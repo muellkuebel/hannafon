@@ -66,6 +66,10 @@ async function gotoApp(page) {
 }
 
 async function submitCode(page) {
+  const skip = page.locator("#btn-skip-onboard");
+  if (await skip.isVisible({ timeout: 2000 }).catch(() => false)) {
+    await skip.click();
+  }
   const input = page.locator("#code-input");
   if (await input.isVisible({ timeout: 4000 }).catch(() => false)) {
     await input.fill(familyCode);
@@ -74,13 +78,15 @@ async function submitCode(page) {
   await page.waitForFunction(() => {
     const photo = document.getElementById("screen-photo");
     const standby = document.getElementById("screen-standby");
+    const setup = document.getElementById("screen-setup-list");
     const code = document.getElementById("screen-code");
     const onPhoto = photo && !photo.hidden;
     const onStandby = standby && !standby.hidden;
+    const onSetup = setup && !setup.hidden;
     const stillCode = code && !code.hidden;
     const err = document.getElementById("code-error");
     if (stillCode && err && !err.hidden && err.textContent) return "error:" + err.textContent;
-    return onPhoto || onStandby;
+    return onPhoto || onStandby || onSetup;
   }, { timeout: 20000 });
   const errText = await page.locator("#code-error").textContent().catch(() => "");
   if (await page.locator("#screen-code").isVisible().catch(() => false)) {
@@ -95,17 +101,69 @@ async function enterCode(page) {
 
 async function tapPerson(page, nr) {
   await page.waitForFunction(
-    (n) => !!document.querySelector(`button.hit[data-nr="${n}"]`),
+    (n) => !!document.querySelector(`button.wall-item[data-nr="${n}"]`),
     nr,
     { timeout: 20000 }
   );
-  await page.locator(`button.hit[data-nr="${nr}"]`).evaluate((el) => el.click());
+  await page.locator(`button.wall-item[data-nr="${nr}"]`).evaluate((el) => el.click());
+}
+
+
+// V2.0: guests must add a photo right after "Wer bist du?". Existing flows
+// complete that mandatory step with a synthetic portrait (no real faces).
+async function syntheticPortraitFile(page, seed = 1) {
+  const b64 = await page.evaluate(async (seed) => {
+    const c = document.createElement("canvas");
+    c.width = 900;
+    c.height = 1200;
+    const x = c.getContext("2d");
+    const hue = (seed * 47) % 360;
+    const g = x.createLinearGradient(0, 0, 0, 1200);
+    g.addColorStop(0, `hsl(${hue}, 28%, 62%)`);
+    g.addColorStop(1, `hsl(${hue}, 30%, 38%)`);
+    x.fillStyle = g;
+    x.fillRect(0, 0, 900, 1200);
+    x.fillStyle = `hsl(${(hue + 150) % 360}, 35%, 45%)`;
+    x.beginPath();
+    x.ellipse(450, 1180, 330, 280, 0, Math.PI, 0);
+    x.fill();
+    x.fillStyle = "#efc9a8";
+    x.beginPath();
+    x.arc(450, 520, 210, 0, Math.PI * 2);
+    x.fill();
+    x.fillStyle = `hsl(${(hue + 30) % 360}, 40%, 25%)`;
+    x.beginPath();
+    x.arc(450, 420, 215, Math.PI, 0);
+    x.fill();
+    const blob = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.9));
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let s = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  }, seed);
+  return { name: "synthetisch.jpg", mimeType: "image/jpeg", buffer: Buffer.from(b64, "base64") };
+}
+
+async function completeGuestPhoto(page, nr = 1) {
+  const shown = await page.locator("#screen-selfphoto").waitFor({ state: "visible", timeout: 6000 }).then(() => true).catch(() => false);
+  if (!shown) return false;
+  const file = await syntheticPortraitFile(page, Number(nr) || 1);
+  await page.locator("#input-photo-gallery").setInputFiles(file);
+  await page.locator("#selfphoto-crop").waitFor({ state: "visible", timeout: 10000 });
+  await page.locator("#btn-crop-next").click();
+  await page.locator("#btn-photo-ok").waitFor({ state: "visible", timeout: 10000 });
+  await page.locator("#btn-photo-ok").click();
+  await page.locator("#screen-standby").waitFor({ state: "visible", timeout: 10000 });
+  return true;
 }
 
 async function identify(page, nr) {
-  await tapPerson(page, nr);
-  await page.locator("#btn-confirm").waitFor({ state: "visible", timeout: 8000 });
-  await page.locator("#btn-confirm").click();
+  const btn = page.locator(`.setup-person-btn[data-nr="${nr}"]`);
+  await btn.waitFor({ state: "visible", timeout: 20000 });
+  await btn.click();
+  await page.locator("#btn-setup-confirm-yes").waitFor({ state: "visible", timeout: 8000 });
+  await page.locator("#btn-setup-confirm-yes").click();
+  if (Number(nr) !== 10) await completeGuestPhoto(page, nr);
 }
 
 const waitVideo = (page) =>
@@ -126,10 +184,10 @@ async function openDisconnectDialog(page) {
 
 async function confirmDisconnect(page) {
   await page.locator("#btn-disconnect-confirm").click();
-  await page.locator("#setup-title").waitFor({ state: "visible", timeout: 8000 });
-  const title = await page.locator("#setup-title h1").innerText();
-  if (!title.includes("Wer bist du? Tippe auf dein Gesicht.")) {
-    throw new Error("expected setup title after disconnect");
+  await page.locator("#screen-setup-list").waitFor({ state: "visible", timeout: 8000 });
+  const title = await page.locator("#screen-setup-list h1").innerText();
+  if (!title.includes("Wer bist du?")) {
+    throw new Error("expected setup list title after disconnect, got: " + title);
   }
   if (await page.locator("#screen-standby").isVisible().catch(() => false)) {
     throw new Error("standby should be gone after disconnect");
@@ -204,15 +262,19 @@ function callablePeople() {
 }
 
 async function assertFaceCenters(page, label) {
-  await waitPhotoReady(page);
-  for (const p of callablePeople()) {
-    await tapFaceCenter(page, p.nr);
-    await page.locator("#zoom-card").waitFor({ state: "visible", timeout: 8000 });
-    const name = (await page.locator("#zoom-name").innerText()).trim();
-    if (name !== p.name) {
-      throw new Error(`${label} face-center #${p.nr}: expected "${p.name}", got "${name}"`);
-    }
-    await unzoom(page);
+  await page.locator("#screen-setup-list").waitFor({ state: "visible", timeout: 10000 });
+  const people = callablePeople();
+  const count = await page.locator("#setup-people-list .setup-person-btn").count();
+  if (count !== people.length) {
+    throw new Error(`${label}: expected ${people.length} setup rows, got ${count}`);
+  }
+  for (const nr of [10, 22, 24]) {
+    const p = people.find((x) => x.nr === nr);
+    await page.locator(`.setup-person-btn[data-nr="${nr}"]`).click();
+    await page.locator("#setup-confirm-sheet").waitFor({ state: "visible", timeout: 4000 });
+    const t = (await page.locator("#setup-confirm-title").innerText()).trim();
+    if (t !== `Bist du ${p.name}?`) throw new Error(`${label}: confirm title "${t}"`);
+    await page.locator("#btn-setup-confirm-no").click();
   }
 }
 
@@ -579,7 +641,8 @@ async function assertLandscapeFullBleed(page, viewport, tag, sim) {
     if (await page.locator(sel).isVisible().catch(() => false)) chrome.push(await page.locator(sel).boundingBox());
   }
   const visibleH = Math.min(geo.innerH, wantBottom); // Playwright can only click inside its viewport
-  for (const p of callablePeople()) {
+  await page.evaluate((nrs) => window.__hannafonTest?.setRegistered?.(nrs, { pin: true }), callablePeople().filter((x) => x.nr !== 10).map((x) => x.nr));
+  for (const p of callablePeople().filter((x) => x.nr !== 10)) {
     const pt = await page.evaluate((n) => window.__hannafonTest.facePoint(n), p.nr);
     const m = 12;
     if (!pt || pt.x < m || pt.x > geo.innerW - m || pt.y < m || pt.y > visibleH - m) {
@@ -613,57 +676,51 @@ async function assertLandscapeFullBleed(page, viewport, tag, sim) {
 // V1.06: every zoomed face lands at the horizontal centre (and 28% height),
 // edge faces included (mirrored blurred extension, no cream gap).
 async function assertZoomCentered(page, p, tag, logArr) {
+  await page.waitForTimeout(560);
   const info = await page.evaluate((nr) => {
-    const t = window.__hannafonTest;
-    const pt = t.facePoint(nr);
-    const st = document.getElementById("photo-stage").getBoundingClientRect();
-    const ext = document.getElementById("photo-extend");
-    const imgs = [...ext.querySelectorAll("img")];
+    const stage = document.getElementById("photo-stage").getBoundingClientRect();
+    const z = window.__hannafonTest.wallZoomInfo();
+    const item = document.querySelector(`.wall-item.is-focused[data-nr="${nr}"]`);
+    const art = item?.querySelector(".frame-art");
+    const sib = document.querySelector(`.wall-item:not(.is-focused)`);
+    const card = document.getElementById("zoom-card")?.getBoundingClientRect();
     return {
-      pt, w: st.width, h: st.height, left: st.left, top: st.top,
-      cov: t.photoCoverage(),
-      extOpacity: getComputedStyle(ext).opacity,
-      extReady: imgs.length === 8 && imgs.every((i) => i.complete && i.naturalWidth > 0),
-      ext: t.photoExtendInfo(),
+      w: stage.width, h: stage.height, left: stage.left, top: stage.top,
+      z,
+      card: card ? { x: card.x, y: card.y, w: card.width, h: card.height } : null,
+      hasPhoto: !!art?.classList.contains("has-photo"),
+      hasPlaceholder: !!art?.querySelector(".frame-placeholder svg"),
+      sibOpacity: sib ? Number(getComputedStyle(sib).opacity) : 0,
     };
   }, p.nr);
   const cx = info.left + info.w / 2;
-  const cy = info.top + info.h * 0.28;
-  if (!info.pt || Math.abs(info.pt.x - cx) > 2 || Math.abs(info.pt.y - cy) > 2) {
-    throw new Error(`${tag}: #${p.nr} not centred when zoomed ${JSON.stringify({ pt: info.pt, cx, cy })}`);
+  const f = info.z?.frame;
+  const expectPhoto = p.hasPhoto !== false;
+  if (!f || Number(info.z?.nr) !== Number(p.nr) || !(info.z?.scale > 1.2)) {
+    throw new Error(`${tag}: #${p.nr} wall zoom missing/not scaled ${JSON.stringify(info)}`);
   }
-  // V1.11: left/right are the designed garden scenery (not mirrored photo),
-  // 1.5 photo widths each; the viewport must stay inside photo + scenery with
-  // a generous margin of scenery still beyond the screen edge.
-  const ext = info.ext;
-  const sideTiles = ext.tiles.filter((t) => t.cx !== 0);
-  if (ext.mode !== "scenery" || sideTiles.length !== 6 || !sideTiles.every((t) => t.scenery && t.ready && t.widthPct >= 149)) {
-    throw new Error(`${tag}: #${p.nr} side extension is not the garden scenery ${JSON.stringify(ext)}`);
+  if (expectPhoto && !info.hasPhoto) {
+    throw new Error(`${tag}: #${p.nr} portrait missing when zoomed`);
   }
-  for (const side of ["left", "right"]) {
-    const st = ext.stats?.[side];
-    // Not a flat bar (cream/black): real mid-tone, textured, green-leaning garden.
-    if (!st || st.meanL < 35 || st.meanL > 215 || st.sdL < 6 || st.green < 2) {
-      throw new Error(`${tag}: ${side} scenery looks wrong ${JSON.stringify(st)}`);
-    }
+  if (!expectPhoto && (!info.hasPlaceholder || info.hasPhoto)) {
+    throw new Error(`${tag}: #${p.nr} placeholder missing when zoomed ${JSON.stringify(info)}`);
   }
-  const cov = info.cov;
-  const vw = cov.w, vh = cov.h;
-  const extL = cov.left - ext.side * cov.dw;
-  const extR = cov.left + cov.dw + ext.side * cov.dw;
-  const extT = cov.top - cov.dh;
-  const extB = cov.top + 2 * cov.dh;
-  const marginL = (0 - extL) / cov.dw; // scenery beyond the left screen edge (photo widths)
-  const marginR = (extR - vw) / cov.dw;
-  if (marginL < 0.5 || marginR < 0.5 || extT > 0 || extB < vh) {
-    throw new Error(`${tag}: #${p.nr} photo runs out ${JSON.stringify({ marginL, marginR, extT, extB, cov })}`);
+  if (Math.abs(f.cx - cx) > 3) {
+    throw new Error(`${tag}: #${p.nr} zoomed frame not centred (${f.cx} vs ${cx})`);
   }
-  if (!cov.covers) {
-    if (!info.extReady || Number(info.extOpacity) < 0.99) {
-      throw new Error(`${tag}: #${p.nr} past the photo edge without extension ${JSON.stringify(info)}`);
-    }
-    logArr?.push(`#${p.nr}`);
+  if (f.h < info.h * 0.34) {
+    throw new Error(`${tag}: #${p.nr} zoomed frame too small (${f.h} vs ${info.h})`);
   }
+  if (f.x < info.left - 1 || f.x + f.w > info.left + info.w + 1 || f.y < info.top - 1) {
+    throw new Error(`${tag}: #${p.nr} zoomed frame clipped ${JSON.stringify(f)}`);
+  }
+  if (info.card && f.y + f.h > info.card.y + 4) {
+    throw new Error(`${tag}: #${p.nr} zoomed frame overlaps zoom-card ${JSON.stringify({ f, card: info.card })}`);
+  }
+  if (info.sibOpacity > 0.5) {
+    throw new Error(`${tag}: #${p.nr} sibling frames should dim while zoomed (${info.sibOpacity})`);
+  }
+  logArr?.push(`#${p.nr}`);
 }
 
 // V1.06: greeting top-right, right-aligned, clear of the right edge (safe area).
@@ -831,24 +888,35 @@ async function phoneContext(browser, viewport) {
 
 async function walkReceiverShots(page, tag) {
   await gotoApp(page);
+  await page.locator("#screen-onboard-device").waitFor({ state: "visible", timeout: 8000 });
+  await page.locator("#btn-choose-iphone").click();
+  await page.locator("#screen-onboard-guide").waitFor({ state: "visible", timeout: 5000 });
+  if ((await page.locator("#guide-steps .guide-step").count()) !== 4) {
+    throw new Error("expected 4 iPhone install steps on " + tag);
+  }
+  await page.locator("#btn-guide-back").click();
+  await page.locator("#btn-choose-android").click();
+  if ((await page.locator("#guide-steps .guide-step").count()) !== 4) {
+    throw new Error("expected 4 Android install steps on " + tag);
+  }
+  await page.locator("#btn-guide-continue").click();
   await page.locator("#code-input").waitFor({ state: "visible", timeout: 8000 });
   await page.waitForTimeout(200);
   await shot(page, `${tag}-code.jpg`);
   await submitCode(page);
-  await page.locator("#setup-title").waitFor({ state: "visible", timeout: 20000 });
-  const title = await page.locator("#setup-title h1").innerText();
-  if (!title.includes("Wer bist du? Tippe auf dein Gesicht.")) {
-    throw new Error("setup title mismatch on " + tag);
+  await page.locator("#screen-setup-list").waitFor({ state: "visible", timeout: 20000 });
+  const title = await page.locator("#screen-setup-list h1").innerText();
+  if (!title.includes("Wer bist du?")) {
+    throw new Error("setup list title mismatch on " + tag + ": " + title);
   }
-  await page.waitForTimeout(400);
+  await page.waitForTimeout(300);
   await assertHidden(page, "#btn-addressbook", tag + " setup is not the host");
-  await assertHidden(page, "#btn-back-photo", tag + " setup not zoomed");
   await shot(page, `${tag}-setup.jpg`);
-  await zoomTo(page, 22, "Daniel");
-  await assertHidden(page, "#btn-addressbook", tag + " setup zoom");
-  await page.locator("#btn-back-photo").waitFor({ state: "visible", timeout: 4000 });
+  await page.locator('.setup-person-btn[data-nr="22"]').click();
+  await page.locator("#setup-confirm-sheet").waitFor({ state: "visible", timeout: 5000 });
   await shot(page, `${tag}-setup-zoom.jpg`);
-  await page.locator("#btn-confirm").click();
+  await page.locator("#btn-setup-confirm-yes").click();
+  await completeGuestPhoto(page, 22);
   await page.locator("#screen-standby").waitFor({ state: "visible", timeout: 8000 });
   await page.locator("#btn-call-host").waitFor({ state: "visible" });
   await page.locator("#btn-disconnect").waitFor({ state: "visible" });
@@ -893,24 +961,41 @@ async function run() {
   try {
     await enterCode(hanna);
 
-    // First-run title
-    const title = await hanna.locator("#setup-title h1").innerText();
-    if (!title.includes("Wer bist du? Tippe auf dein Gesicht.")) {
-      throw new Error("setup title mismatch");
+    // V2.0 standalone PWA skips onboarding steps 1 & 2 straight to #screen-code
+    {
+      const saCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+      await saCtx.addInitScript(() => {
+        Object.defineProperty(navigator, "standalone", { value: true, configurable: true });
+      });
+      const sa = await saCtx.newPage();
+      await gotoApp(sa);
+      await sa.locator("#code-input").waitFor({ state: "visible", timeout: 8000 });
+      await assertHidden(sa, "#screen-onboard-device", "standalone skips onboarding");
+      await assertHidden(sa, "#btn-code-back-guide", "standalone hides back-to-guide link");
+      await saCtx.close();
+      results.push("V2.0 onboarding wizard (iPhone/Android 4-step guides, standalone skips to code)");
     }
 
-    // Untappable: 7 and 12 must have no hit target
-    if ((await hanna.locator("button.hit[data-nr='7']").count()) !== 0) {
-      throw new Error("nr 7 should not have a hit target");
+    // Step 4: "Wer bist du?" photo + name list (22 selectable: 21 callable + Hanna #10; no #7/#12)
+    await hanna.locator("#screen-setup-list").waitFor({ state: "visible", timeout: 10000 });
+    const title = await hanna.locator("#screen-setup-list h1").innerText();
+    if (!title.includes("Wer bist du?")) {
+      throw new Error("setup list title mismatch: " + title);
     }
-    if ((await hanna.locator("button.hit[data-nr='12']").count()) !== 0) {
-      throw new Error("nr 12 should not have a hit target");
+    if ((await hanna.locator('.setup-person-btn[data-nr="7"]').count()) !== 0) {
+      throw new Error("nr 7 should not be in setup list");
     }
-    if ((await hanna.locator("button.hit[data-nr='10']").count()) !== 1) {
-      throw new Error("host nr 10 should be tappable");
+    if ((await hanna.locator('.setup-person-btn[data-nr="12"]').count()) !== 0) {
+      throw new Error("nr 12 should not be in setup list");
     }
-    if ((await hanna.locator("button.hit[data-nr='21']").count()) !== 1) {
-      throw new Error("nr 21 should be tappable and distinct from the host");
+    if ((await hanna.locator('.setup-person-btn[data-nr="10"]').count()) !== 1) {
+      throw new Error("host nr 10 should be in setup list");
+    }
+    if ((await hanna.locator('.setup-person-btn[data-nr="21"]').count()) !== 1) {
+      throw new Error("nr 21 should be in setup list");
+    }
+    if ((await hanna.locator('.setup-person-btn[data-nr="24"]').count()) !== 1) {
+      throw new Error("Elly nr 24 should be in setup list");
     }
 
     await shot(hanna, "setup-title.jpg");
@@ -945,55 +1030,287 @@ async function run() {
     await assertStatusStrip(daniel, "iphone14");
     results.push("V1.07 black page/app/theme-color/manifest, standalone status strip, iPad top-corner rounding only (bottom square, not iPhone)");
 
-    if ((await hanna.locator("i.halo").count()) < 20) {
-      throw new Error("expected discreet halos on tappable people");
-    }
-
-    // Zoom every tappable person and screenshot (no black edges, soft silhouette).
-    const people = loadPeople().filter((p) => p.tappable !== false);
-    const centerLog = [];
-    for (const p of people) {
-      await zoomTo(hanna, p.nr, p.name);
-      await assertZoomCentered(hanna, p, "ipad-10", centerLog);
-      const file = `zoom-${p.nr}-${slug(p.name)}.jpg`;
-      await shot(hanna, file);
-      if (p.nr === 22) await shot(hanna, "hanna-zoom-call.jpg");
-      if (p.nr === 23) await shot(hanna, "zoom-melanie.jpg");
-      if (p.nr === 10) await shot(hanna, "zoom-hanna.jpg");
-      await unzoom(hanna);
-      process.stdout.write(`zoomed ${p.nr} ${p.name}\n`);
-    }
-    results.push("zoom gallery " + people.length + " (every face centred; edges " + centerLog.join(" ") + ")");
-
-    // V1.11: leftmost / rightmost callable face centred on iPad landscape,
-    // iPad portrait and a phone, with wide garden scenery (no mirrored photo)
-    // still beyond the screen edge on the outer side.
+    // V2.0: Hanna's custom retro trill ringtone (host) vs standard ringtone (guests)
     {
-      const callable = loadPeople().filter((p) => p.tappable !== false && p.callable !== false && p.nr !== 10);
-      const byX = [...callable].sort((a, b) => a.cx - b.cx);
-      const edges = [byX[0], byX[byX.length - 1]];
-      const edgeLog = [];
-      for (const [w, h] of [[1180, 820], [820, 1180], [390, 844]]) {
+      const hRing = await hanna.evaluate(() => window.__hannafonTest.audioDebug().ringSrc);
+      const dRing = await daniel.evaluate(() => window.__hannafonTest.audioDebug().ringSrc);
+      if (!String(hRing).includes("ringtone-hanna.m4a")) {
+        throw new Error("Hanna should use ringtone-hanna.m4a, got " + hRing);
+      }
+      if (!String(dRing).includes("ringtone.m4a") || String(dRing).includes("hanna")) {
+        throw new Error("Guest should keep ringtone.m4a, got " + dRing);
+      }
+      const res = await fetch("http://127.0.0.1:4173/hannafon/sounds/ringtone-hanna.m4a");
+      if (!res.ok || (await res.arrayBuffer()).byteLength < 50000) {
+        throw new Error("ringtone-hanna.m4a asset missing/empty: status=" + res.status);
+      }
+      results.push("V2.0 Hanna custom ringtone (sounds/ringtone-hanna.m4a; guests keep ringtone.m4a)");
+    }
+
+    // V2.0: Grayed-out & non-tappable contacts until they set up Hannafon (live flip + disconnect)
+    {
+      // Right now only Hanna (#10) and Daniel (#22) have set up devices.
+      await hanna.waitForFunction(() => {
+        const reg = window.__hannafonTest.registeredNrs();
+        return reg.includes(22) && !reg.includes(1) && !reg.includes(24);
+      }, { timeout: 8000 });
+      const st0 = await hanna.evaluate(() => {
+        const d = document.querySelector('.wall-item[data-nr="22"]');
+        return {
+          d: !!d && !d.classList.contains("is-unregistered") && !d.disabled,
+          shown: [...document.querySelectorAll(".wall-item")].map((el) => Number(el.dataset.nr)),
+        };
+      });
+      if (!st0.d || st0.shown.join(",") !== "22") {
+        throw new Error("Hanna must only see registered people: " + JSON.stringify(st0));
+      }
+      await assertHidden(hanna, "#zoom-card", "initial wall");
+      // Adressbuch hides unregistered people too.
+      await hanna.locator("#btn-addressbook").click();
+      await hanna.locator("#screen-addressbook").waitFor({ state: "visible", timeout: 5000 });
+      const abShown = await hanna.$$eval("#ab-list .ab-row", (rows) => rows.map((r) => Number(r.dataset.nr)));
+      if (abShown.join(",") !== "22") throw new Error("Adressbuch must only show registered people: " + abShown.join(","));
+      await hanna.locator("#btn-ab-close").click();
+      await hanna.locator("#screen-addressbook").waitFor({ state: "hidden", timeout: 5000 });
+
+      // Live flip: Maria (#1) sets up Hannafon on a fresh phone -> immediately flips to color on Hanna's wall!
+      const mCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+      const mPage = await mCtx.newPage();
+      await enterCode(mPage);
+      await identify(mPage, 1);
+      await mPage.locator("#screen-standby").waitFor({ state: "visible", timeout: 8000 });
+      await hanna.waitForFunction(() => {
+        const el = document.querySelector('.wall-item[data-nr="1"]');
+        return el && !el.classList.contains("is-unregistered") && !el.disabled;
+      }, { timeout: 8000 });
+      // Verify Maria is now tappable & zooms cleanly!
+      await zoomTo(hanna, 1, "Maria");
+      await unzoom(hanna);
+
+      // Disconnect while Hanna is zoomed in: keep her zoom, apply after zooming out.
+      await zoomTo(hanna, 22, "Daniel");
+      await openDisconnectDialog(mPage);
+      await confirmDisconnect(mPage);
+      await hanna.waitForFunction(() => !window.__hannafonTest.registeredNrs().includes(1), { timeout: 8000 });
+      await hanna.waitForTimeout(250);
+      if (await hanna.locator('.wall-item[data-nr="1"]').count() !== 1) throw new Error("wall must not rearrange while Hanna is zoomed in");
+      if (!(await hanna.locator("#zoom-card").isVisible())) throw new Error("Hanna's zoom must stay during deferred wall change");
+      await unzoom(hanna);
+      await hanna.waitForFunction(() => !document.querySelector('.wall-item[data-nr="1"]'), { timeout: 8000 });
+      await mCtx.close();
+      results.push("V2.0 Hanna wall and Adressbuch hide unregistered people (live appear on setup, disappear on disconnect, deferred while zoomed)");
+
+      // Mark all 21 callable people registered locally so the visual all-frames zoom/layout checks can tap every frame.
+      const allCallable = loadPeople().filter((p) => p.callable && p.tappable !== false && !p.isHost).map((p) => p.nr);
+      await hanna.evaluate((nrs) => window.__hannafonTest.setRegistered(nrs, { pin: true }), allCallable);
+      await hanna.waitForTimeout(520);
+    }
+
+    // V2.0: Museum gallery wall: 21 callable frames (incl. Elly #24, no 7/10/12),
+    // varied styles/mats/sizes, visible nameplates, no overlaps, no scroll on 1180x820,
+    // true smooth wall zoom on middle, corner, and Elly frames + scrolled portrait zoom.
+    {
+      const wi = await hanna.evaluate(() => window.__hannafonTest.wallInfo());
+      if (!wi || wi.count !== 21) throw new Error("expected 21 callable frames on host wall, got " + wi?.count);
+      const nrs = new Set(wi.items.map((i) => i.nr));
+      for (const bad of [7, 10, 12]) {
+        if (nrs.has(bad)) throw new Error("host wall must exclude #" + bad);
+      }
+      if (!nrs.has(24)) throw new Error("host wall must include Elly (#24)");
+      const frames = new Set(wi.items.map((i) => i.frame));
+      const mats = new Set(wi.items.map((i) => i.mat));
+      const sizes = new Set(wi.items.map((i) => i.size));
+      if (frames.size < 5 || mats.size < 4 || sizes.size < 5) {
+        throw new Error(`expected museum variety, got frames=${frames.size} mats=${mats.size} sizes=${sizes.size}`);
+      }
+      if (wi.scrollH > wi.clientH + 2) {
+        throw new Error(`1180x820 gallery wall should fit without scrolling (${wi.scrollH} > ${wi.clientH})`);
+      }
+      for (const it of wi.items) {
+        if (it.nr === 24) {
+          if (it.hasPhoto || !it.hasPlaceholder || it.name !== "Elly") {
+            throw new Error(`Elly (#24) must render placeholder + nameplate: ${JSON.stringify(it)}`);
+          }
+        } else if (!it.hasPhoto) {
+          throw new Error(`frame #${it.nr} missing portrait`);
+        }
+        if (!it.name || !it.plaque || it.plaque.h < 14) throw new Error(`frame #${it.nr} missing nameplate`);
+      }
+      // Check no two frames overlap each other, and none overlap greeting or Adressbuch.
+      for (let i = 0; i < wi.items.length; i++) {
+        for (let j = i + 1; j < wi.items.length; j++) {
+          const a = wi.items[i].box, b = wi.items[j].box;
+          if (a.x < b.x + b.w - 1 && b.x < a.x + a.w - 1 && a.y < b.y + b.h - 1 && b.y < a.y + a.h - 1) {
+            throw new Error(`frames #${wi.items[i].nr} and #${wi.items[j].nr} overlap`);
+          }
+        }
+      }
+      const greetBox = await hanna.locator("#greeting").boundingBox();
+      const abBox = await hanna.locator("#btn-addressbook").boundingBox();
+      for (const it of wi.items) {
+        const b = { x: it.box.x, y: it.box.y, width: it.box.w, height: it.box.h };
+        if (boxesOverlap(b, greetBox)) throw new Error(`frame #${it.nr} overlaps greeting`);
+        if (boxesOverlap(b, abBox)) throw new Error(`frame #${it.nr} overlaps Adressbuch`);
+      }
+      // True smooth wall zoom: corner top-left (#15 Anja), middle (#22 Daniel),
+      // Elly placeholder (#24), oval (#17 Elena), corner bottom-right (#19 Vincent).
+      const sample = [15, 22, 24, 17, 19].map((nr) => loadPeople().find((p) => p.nr === nr));
+      const spotLog = [];
+      for (const p of sample) {
+        await zoomTo(hanna, p.nr, p.name);
+        await assertZoomCentered(hanna, p, "wall-ipad-10", spotLog);
+        if (p.nr === 22) await shot(hanna, "hanna-zoom-call.jpg");
+        if (p.nr === 15) await shot(hanna, "zoom-15-anja.jpg");
+        if (p.nr === 24) await shot(hanna, "zoom-24-elly.jpg");
+        await unzoom(hanna);
+        await hanna.waitForTimeout(180);
+        const afterUnzoom = await hanna.evaluate(() => window.__hannafonTest.wallZoomInfo());
+        if (afterUnzoom !== null) throw new Error(`unzoom did not clear wallZoom for #${p.nr}`);
+      }
+      // Responsive check: iPad portrait (820x1180), iPad mini portrait (744x1133), iPhone (390x844).
+      for (const [w, h] of [[820, 1180], [744, 1133], [390, 844]]) {
         await hanna.setViewportSize({ width: w, height: h });
-        await hanna.waitForTimeout(500);
-        for (const p of edges) {
-          await zoomTo(hanna, p.nr, p.name);
-          await assertZoomCentered(hanna, p, `edge ${w}x${h}`, null);
-          const m = await hanna.evaluate(() => {
-            const t = window.__hannafonTest;
-            const c = t.photoCoverage();
-            const side = t.photoExtendInfo().side;
-            // Scenery still beyond each screen edge, in photo widths.
-            return { l: (side * c.dw - c.left) / c.dw, r: (c.left + c.dw + side * c.dw - c.w) / c.dw };
+        await hanna.waitForTimeout(450);
+        const rw = await hanna.evaluate(() => window.__hannafonTest.wallInfo());
+        if (!rw || rw.count !== 21) throw new Error(`wall ${w}x${h}: expected 21 frames`);
+        // On scrolled iPhone portrait, scroll down to a bottom frame (Vincent #19) and zoom it cleanly!
+        const targetNr = w <= 420 ? 19 : 22;
+        const targetP = loadPeople().find((p) => p.nr === targetNr);
+        if (w <= 420) {
+          await hanna.evaluate((nr) => {
+            document.querySelector(`.wall-item[data-nr="${nr}"]`)?.scrollIntoView({ block: "center" });
+          }, targetNr);
+          await hanna.waitForTimeout(200);
+        }
+        await zoomTo(hanna, targetP.nr, targetP.name);
+        await assertZoomCentered(hanna, targetP, `wall ${w}x${h}`, null);
+        await assertZoomLayout(hanna, `wall ${w}x${h}`);
+        await unzoom(hanna);
+      }
+      await hanna.setViewportSize({ width: 1180, height: 820 });
+      await hanna.waitForTimeout(450);
+      results.push(`V2.0 museum gallery wall (21 frames incl. Elly #24, ${frames.size} styles, ${mats.size} mats, ${sizes.size} shapes, no scroll on 1180x820, true smooth wall zoom on middle/corner/Elly/scrolled-portrait)`);
+    }
+
+    // V2.0: adaptive wall for 0, few and all configured people on both iPad sizes.
+    {
+      const all = loadPeople().filter((p) => p.callable && p.tappable !== false && !p.isHost).map((p) => p.nr);
+      const set = async (list) => {
+        await hanna.evaluate((nrs) => window.__hannafonTest.setRegistered(nrs, { pin: true }), list);
+        await hanna.waitForTimeout(120);
+      };
+      const stable = await hanna.evaluate(() => Object.fromEntries(window.__hannafonTest.wallInfo().items.map((i) => [i.nr, `${i.frame}/${i.mat}/${i.size}`])));
+      for (const [w, h] of [[1180, 820], [1133, 744]]) {
+        await hanna.setViewportSize({ width: w, height: h });
+        await hanna.waitForTimeout(450);
+        const widths = {};
+        for (const n of [0, 1, 3, 5, 9, 14, 21]) {
+          const chosen = all.slice(0, n);
+          await set(chosen);
+          await hanna.waitForTimeout(300);
+          const info = await hanna.evaluate(() => {
+            const wi = window.__hannafonTest.wallInfo();
+            const g = document.getElementById("greeting").getBoundingClientRect();
+            const ab = document.getElementById("btn-addressbook").getBoundingClientRect();
+            const ov = (a, b) => a.x < b.x + b.width - 1 && a.x + a.w > b.x + 1 && a.y < b.y + b.height - 1 && a.y + a.h > b.y + 1;
+            const errors = [];
+            wi.items.forEach((it, i) => {
+              const b = it.box;
+              if (ov(b, g)) errors.push(`#${it.nr} overlaps greeting`);
+              if (ov(b, ab)) errors.push(`#${it.nr} overlaps Adressbuch`);
+              if (b.x < 0 || b.y < 0 || b.x + b.w > innerWidth + 1 || b.y + b.h > innerHeight + 1) errors.push(`#${it.nr} outside viewport`);
+              for (let j = i + 1; j < wi.items.length; j++) {
+                const o = wi.items[j].box;
+                if (ov(b, { x: o.x, y: o.y, width: o.w, height: o.h })) errors.push(`#${it.nr} overlaps #${wi.items[j].nr}`);
+              }
+            });
+            if (wi.scrollH > wi.clientH + 2 || wi.scrollW > wi.clientW + 2) errors.push("wall scrolls");
+            return {
+              count: wi.count,
+              nrs: wi.items.map((i) => i.nr),
+              styles: wi.items.map((i) => [i.nr, `${i.frame}/${i.mat}/${i.size}`]),
+              avg: wi.items.length ? wi.items.reduce((sum, i) => sum + i.box.w, 0) / wi.items.length : 0,
+              center: wi.items.length
+                ? (Math.min(...wi.items.map((i) => i.box.x)) + Math.max(...wi.items.map((i) => i.box.x + i.box.w))) / 2
+                : innerWidth / 2,
+              empty: !!document.getElementById("wall-empty"),
+              gray: document.querySelectorAll(".wall-item.is-unregistered").length,
+              errors,
+            };
           });
-          edgeLog.push(`#${p.nr}@${w}x${h} L${m.l.toFixed(2)}/R${m.r.toFixed(2)}`);
-          await shot(hanna, `v111-edge-${p.nr}-${w}x${h}.jpg`);
-          await unzoom(hanna);
+          const label = `${w}x${h}, ${n} people`;
+          if (info.count !== n || info.gray || info.errors.length) throw new Error(`adaptive wall ${label}: ` + JSON.stringify(info));
+          if ([...info.nrs].sort((x, y) => x - y).join(",") !== [...chosen].sort((x, y) => x - y).join(",")) throw new Error("adaptive wall wrong people " + label);
+          for (const [nr, st] of info.styles) if (stable[nr] !== st) throw new Error(`frame style changed for #${nr} (${label})`);
+          if (info.empty !== (n === 0)) throw new Error("empty wall message mismatch " + label);
+          if (Math.abs(info.center - w / 2) > w * 0.12) throw new Error("wall not centered " + label + ": " + info.center);
+          widths[n] = info.avg;
+        }
+        if (!(widths[1] > widths[21] * 1.5 && widths[5] > widths[21] * 1.3)) {
+          throw new Error(`few people should have larger frames at ${w}x${h}: ` + JSON.stringify(widths));
         }
       }
       await hanna.setViewportSize({ width: 1180, height: 820 });
+      await hanna.waitForTimeout(400);
+
+      // Empty state: wall + Adressbuch, no errors.
+      await set([]);
+      const emptyText = await hanna.locator("#wall-empty").innerText();
+      if (!emptyText.includes("Bald hängen hier deine Lieben")) throw new Error("empty wall text: " + emptyText);
+      await hanna.locator("#btn-addressbook").click();
+      if ((await hanna.locator("#ab-list .ab-row").count()) !== 0) throw new Error("empty address book should have no rows");
+      await hanna.locator("#btn-ab-close").click();
+
+      // One rebuild per change, none for an identical update.
+      const few = [22, 1, 24, 15, 23];
+      const b0 = await hanna.evaluate(() => window.__hannafonTest.wallBuildCount());
+      const builds = await hanna.evaluate((few) => {
+        window.__hannafonTest.setRegistered(few, { pin: true });
+        window.__hannafonTest.setRegistered(few, { pin: true });
+        return window.__hannafonTest.wallBuildCount();
+      }, few);
+      if (builds !== b0 + 1) throw new Error(`expected one wall rebuild, got ${builds - b0}`);
       await hanna.waitForTimeout(500);
-      results.push("V1.11 edge faces centred with garden scenery (" + edgeLog.join(" ") + ")");
+
+      // Zoom and group selection on the filtered wall.
+      await zoomTo(hanna, 1, "Maria");
+      await hanna.locator("#btn-add-more").click();
+      await hanna.locator("#select-bar").waitFor({ state: "visible", timeout: 5000 });
+      await hanna.locator('.wall-item[data-nr="22"]').evaluate((el) => el.click());
+      const sel = await hanna.locator("#btn-group-call").getAttribute("data-nrs");
+      if (sel !== "1,22") throw new Error("group selection on filtered wall: " + sel);
+      if ((await hanna.locator('.wall-item.is-selected').count()) !== 2) throw new Error("selection lost after layout change");
+      // Disconnecting one selected person removes only that person from the selection.
+      await set([1, 24, 15, 23]);
+      const sel2 = await hanna.locator("#btn-group-call").getAttribute("data-nrs");
+      if (sel2 !== "1") throw new Error("disconnected person must leave group selection: " + sel2);
+      await hanna.locator("#btn-back-photo").click();
+      await hanna.locator("#select-bar").waitFor({ state: "hidden", timeout: 5000 });
+
+      // Adressbuch follows the live filtered list; missed calls stay unchanged.
+      await hanna.locator("#btn-addressbook").click();
+      await set([24, 15, 23]);
+      let book = await hanna.$$eval("#ab-list .ab-row", (rows) => rows.map((r) => Number(r.dataset.nr)).sort((a, b) => a - b));
+      if (book.join(",") !== "15,23,24") throw new Error("Adressbuch live filter: " + book.join(","));
+      await hanna.locator("#btn-ab-close").click();
+      const missedNrs = await hanna.evaluate(async () => {
+        const t = window.__hannafonTest;
+        const before = t.missedRaw();
+        t.injectMissed([{ from: 2, count: 1, last: Date.now() }]);
+        t.openMissed();
+        t.setRegistered([24, 15, 23], { pin: true });
+        const nrs = [...document.querySelectorAll("#ab-list .ab-row")].map((r) => Number(r.dataset.nr));
+        // Restore an empty list without sending a server change.
+        t.injectMissed([]);
+        t.dismissBook();
+        if (before.length) t.injectMissed(before);
+        return nrs;
+      });
+      if (missedNrs.join(",") !== "2") throw new Error("missed calls list must stay unchanged: " + missedNrs.join(","));
+
+      await set(all);
+      await hanna.waitForTimeout(450);
+      results.push("V2.0 adaptive wall for 0/1/3/5/9/14/21 people on 1180x820 and 1133x744 (centered, larger when few, stable frames, no scroll), empty state, zoom, group selection, Adressbuch");
     }
 
     // Adressbuch: host only, overview only, callable people only.
@@ -1018,6 +1335,15 @@ async function run() {
       throw new Error("addressbook people mismatch: " + listNrs.join(","));
     }
     if (!listNrs.includes(21)) throw new Error("Hannah (#21) must be in the addressbook");
+    if (!listNrs.includes(24)) throw new Error("Elly (#24) must be in the addressbook");
+    const ellyRow = await hanna.evaluate(() => {
+      const r = document.querySelector('#ab-list .ab-row[data-nr="24"]');
+      const av = r?.querySelector(".ab-avatar");
+      return { name: r?.querySelector(".ab-name")?.textContent?.trim(), letter: av?.querySelector(".ab-letter")?.textContent?.trim(), hasPhoto: !!av?.classList.contains("has-photo") };
+    });
+    if (ellyRow.name !== "Elly" || ellyRow.letter !== "E" || ellyRow.hasPhoto) {
+      throw new Error("Elly addressbook avatar mismatch: " + JSON.stringify(ellyRow));
+    }
     const rowName = (await hanna.locator('#ab-list .ab-row[data-nr="22"] .ab-name').innerText()).trim();
     if (rowName !== "Daniel") throw new Error("addressbook row #22 name: " + rowName);
     await hanna.waitForTimeout(300);
@@ -1229,11 +1555,9 @@ async function run() {
       await hanna.setViewportSize({ width: 1180, height: 820 });
       await hanna.waitForTimeout(500);
       await zoomTo(hanna, 1, "Maria");
-      // Not for Hanna herself (no Anrufen, no group).
+      // Hanna herself is not on the host gallery wall.
       await unzoom(hanna);
-      await zoomTo(hanna, 10, "Hanna");
-      await assertHidden(hanna, "#btn-add-more", "zoomed on Hanna herself");
-      await unzoom(hanna);
+      await assertHidden(hanna, '.wall-item[data-nr="10"]', "Hanna herself is not on the host wall");
 
       // b) select mode
       await zoomTo(hanna, 1, "Maria");
@@ -1268,17 +1592,17 @@ async function run() {
       if ((await label()) !== "Maria und Daniel anrufen") throw new Error("two names: " + (await label()));
       await tapPerson(hanna, 23);
       if ((await label()) !== "Maria, Daniel und Melanie anrufen") throw new Error("three names: " + (await label()));
-      if ((await hanna.locator(".sel-ring").count()) !== 3) throw new Error("three green rings expected");
-      if ((await hanna.locator(".sel-ring .sel-check").count()) !== 3) throw new Error("three checks expected");
+      if ((await hanna.locator(".wall-item.is-selected").count()) !== 3) throw new Error("three green rings expected");
+      if ((await hanna.locator(".wall-item.is-selected .frame-check").count()) !== 3) throw new Error("three checks expected");
       await tapPerson(hanna, 9); // 4th: refused, calm hint
       if (JSON.stringify(await sel()) !== "[1,22,23]") throw new Error("max 3 others: " + JSON.stringify(await sel()));
       await hanna.locator("#select-hint").waitFor({ state: "visible", timeout: 2000 });
       await shot(hanna, "v109-select-max.jpg");
-      await tapPerson(hanna, 10); // Hanna herself: not selectable
+      if ((await hanna.locator("button.wall-item[data-nr='10']").count()) !== 0) throw new Error("Hanna must not be on the wall in select mode");
       if (JSON.stringify(await sel()) !== "[1,22,23]") throw new Error("Hanna must not be selectable");
       await tapPerson(hanna, 23); // deselect
       if ((await label()) !== "Maria und Daniel anrufen") throw new Error("deselect: " + (await label()));
-      if ((await hanna.locator(".sel-ring").count()) !== 2) throw new Error("two rings after deselect");
+      if ((await hanna.locator(".wall-item.is-selected").count()) !== 2) throw new Error("two rings after deselect");
       {
         const bar = await hanna.locator("#btn-group-call").boundingBox();
         if (Math.abs(bar.x + bar.width / 2 - hanna.viewportSize().width / 2) > 3) throw new Error("group pill must be centred");
@@ -1300,7 +1624,7 @@ async function run() {
       await hanna.locator("#btn-back-photo").click();
       await assertHidden(hanna, "#select-bar", "select cancelled");
       if ((await sel()) !== null) throw new Error("selection must be cleared");
-      if ((await hanna.locator(".sel-ring").count()) !== 0) throw new Error("rings must be gone");
+      if ((await hanna.locator(".wall-item.is-selected").count()) !== 0) throw new Error("rings must be gone");
       if (!(await hanna.locator("#greeting-line1").innerText()).startsWith("Hallo")) throw new Error("greeting back");
       await hanna.locator("#btn-addressbook").waitFor({ state: "visible", timeout: 3000 });
       await assertHidden(hanna, "#btn-back-photo", "after Abbrechen");
@@ -1313,7 +1637,7 @@ async function run() {
       await zoomTo(hanna, 1, "Maria");
       {
         const txt = (await hanna.locator("#btn-back-photo").innerText()).replace(/\s+/g, " ").trim();
-        if (txt !== "Zum Foto") throw new Error("zoom card corner pill must say Zum Foto, got " + txt);
+        if (txt !== "Zur Wand") throw new Error("zoom card corner pill must say Zur Wand, got " + txt);
         if (!(await hanna.locator("#btn-back-photo .icon-heads").isVisible())) throw new Error("Zum Foto keeps the heads icon");
       }
       await hanna.locator("#btn-back-photo").click();
@@ -1549,7 +1873,7 @@ async function run() {
     if ((await hanna.locator("#zoom-name").innerText()).trim() !== "Daniel") {
       throw new Error("expected Daniel zoomed before outside-tap test");
     }
-    await tapFaceCenter(hanna, 23);
+    await hanna.mouse.click(24, 200);
     await hanna.waitForFunction(() => !document.getElementById("photo-stage")?.classList.contains("is-zoomed"), {
       timeout: 5000,
     });
@@ -1572,7 +1896,7 @@ async function run() {
     await hanna.locator("#btn-back-photo").waitFor({ state: "visible", timeout: 5000 });
     await assertHidden(hanna, "#btn-addressbook", "zoomed");
     const backText = (await hanna.locator("#btn-back-photo").innerText()).replace(/\s+/g, " ").trim();
-    if (backText !== "Zum Foto") throw new Error("back label: " + backText);
+    if (backText !== "Zur Wand") throw new Error("back label: " + backText);
     // V1.11: on the zoom card "Zum Foto" moved to the bottom-left (same height as Adressbuch).
     await assertZoomLayout(hanna, "zoomed Daniel");
     const backBox = await hanna.locator("#btn-back-photo").boundingBox();
@@ -1649,8 +1973,10 @@ async function run() {
     await miniCtx.grantPermissions(["camera", "microphone", "notifications"], { origin: ORIGIN });
     const mini = await miniCtx.newPage();
     await enterCode(mini);
-    await mini.locator("#setup-title").waitFor({ state: "visible", timeout: 20000 });
+    await mini.locator("#screen-setup-list").waitFor({ state: "visible", timeout: 20000 });
+    await identify(mini, 10);
     await waitPhotoReady(mini);
+    await mini.evaluate((nrs) => window.__hannafonTest?.setRegistered?.(nrs, { pin: true }), Array.from({ length: 24 }, (_, i) => i + 1));
     await cyclePad(mini, { width: 1133, height: 744 }, { width: 744, height: 1133 }, "ipad-mini");
     await mini.setViewportSize({ width: 1133, height: 744 });
     await mini.waitForTimeout(300);
@@ -1678,7 +2004,7 @@ async function run() {
     }
     {
       const dbg = await hanna.evaluate(() => window.__hannafonTest.audioDebug());
-      if (!dbg.ringSrc.includes("sounds/ringtone.m4a")) throw new Error("ringtone element src " + dbg.ringSrc);
+      if (!dbg.ringSrc.includes("sounds/ringtone-hanna.m4a")) throw new Error("ringtone element src " + dbg.ringSrc);
       if (!dbg.log.some((l) => l.ev === "ring-file-play" || l.ev === "ring-file-blocked")) {
         throw new Error("startRingtone must attempt the ringtone <audio>: " + JSON.stringify(dbg.log));
       }
@@ -2045,7 +2371,7 @@ async function run() {
         metas: [...document.querySelectorAll("#ab-list .ab-meta")].filter((m) => !m.hidden).length,
         empty: !document.getElementById("ab-empty").hidden,
       }));
-      if (book.title !== "Adressbuch" || book.n !== 20 || book.metas || book.empty) throw new Error("Adressbuch changed " + JSON.stringify(book));
+      if (book.title !== "Adressbuch" || book.n !== 21 || book.metas || book.empty) throw new Error("Adressbuch changed " + JSON.stringify(book));
       await hanna.locator("#btn-ab-close").click();
       await hanna.locator("#screen-addressbook").waitFor({ state: "hidden", timeout: 5000 });
 
@@ -2253,8 +2579,10 @@ async function run() {
       await fbCtx.grantPermissions(["camera", "microphone", "notifications"], { origin: ORIGIN });
       const fb = await fbCtx.newPage();
       await enterCode(fb);
-      await fb.locator("#setup-title").waitFor({ state: "visible", timeout: 20000 });
+      await fb.locator("#screen-setup-list").waitFor({ state: "visible", timeout: 20000 });
+      await identify(fb, 10);
       await waitPhotoReady(fb);
+      await fb.evaluate((nrs) => window.__hannafonTest?.setRegistered?.(nrs, { pin: true }), Array.from({ length: 24 }, (_, i) => i + 1));
       for (const [vp, sim, tag] of [
         [{ width: 1133, height: 744 }, null, "ipad-mini 1133x744"],
         [{ width: 1133, height: 720 }, { standalone: true, screenW: 744, screenH: 1133, safeTop: 0, expectGap: 0 }, "ipad-mini opaque bar 1133x720"],
@@ -2274,7 +2602,7 @@ async function run() {
       const aCtx = await mediaContext(browser, { permState: "prompt" });
       const a = await aCtx.newPage();
       await enterCode(a);
-      await a.locator("#setup-title").waitFor({ state: "visible", timeout: 20000 });
+      await a.locator("#screen-setup-list").waitFor({ state: "visible", timeout: 20000 });
       await a.waitForTimeout(600);
       let g = await gumInfo(a);
       if (g.calls !== 0) throw new Error("no camera request before any tap, got " + g.calls);
@@ -2344,10 +2672,186 @@ async function run() {
       results.push("camera/mic denied handled");
     }
 
+
+    // -----------------------------------------------------------------------
+    // V2.0: self photo upload (mandatory onboarding step, change later, rights,
+    // live swap on Hanna's wall, versioned caching without re-download)
+    // -----------------------------------------------------------------------
+    {
+      const API = "http://127.0.0.1:8787";
+      const codeHeader = { "X-Family-Code": familyCode };
+      const ipadCtx = { viewport: { width: 1180, height: 820 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, permissions: ["camera", "microphone", "notifications"] };
+      const phoneCtx = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, permissions: ["camera", "microphone", "notifications"] };
+
+      const hCtx = await browser.newContext(ipadCtx);
+      const H = await hCtx.newPage();
+      await enterCode(H);
+      await identify(H, 10);
+      await H.locator("#screen-photo").waitFor({ state: "visible", timeout: 15000 });
+      await H.evaluate(() => window.__hannafonTest.setRegistered(Array.from({ length: 24 }, (_, i) => i + 1), { pin: true }));
+
+      const mediaReqs = [];
+      H.on("request", (r) => { if (r.url().includes("/api/media/")) mediaReqs.push(r.url()); });
+
+      // 1) Mandatory step for a guest (Elly #24, no photo yet -> monogram)
+      const ellyBefore = await H.evaluate(() => window.__hannafonTest.wallInfo().items.find((i) => i.nr === 24));
+      if (!ellyBefore || ellyBefore.hasPhoto) throw new Error("Elly should start with monogram placeholder");
+
+      const eCtx = await browser.newContext(phoneCtx);
+      const E = await eCtx.newPage();
+      await enterCode(E);
+      await E.locator('.setup-person-btn[data-nr="24"]').click();
+      await E.locator("#btn-setup-confirm-yes").click();
+      await E.locator("#screen-selfphoto").waitFor({ state: "visible", timeout: 8000 });
+      if (await E.locator("#screen-standby").isVisible()) throw new Error("guest must not skip the photo step");
+      const camAttrs = await E.locator("#input-photo-camera").evaluate((el) => ({ accept: el.accept, capture: el.getAttribute("capture") }));
+      if (camAttrs.capture !== "user" || !camAttrs.accept.includes("image/")) throw new Error("camera input attrs " + JSON.stringify(camAttrs));
+      if (await E.locator("#btn-selfphoto-cancel").isVisible()) throw new Error("mandatory step must not offer Abbrechen");
+      // Reload: still blocked on the photo step.
+      await E.reload({ waitUntil: "load" });
+      await E.locator("#screen-selfphoto").waitFor({ state: "visible", timeout: 15000 });
+      const file1 = await syntheticPortraitFile(E, 24);
+      await E.locator("#input-photo-gallery").setInputFiles(file1);
+      await E.locator("#selfphoto-crop").waitFor({ state: "visible", timeout: 10000 });
+      // move + zoom a bit
+      const stageBox = await E.locator("#crop-stage").boundingBox();
+      await E.mouse.move(stageBox.x + stageBox.width / 2, stageBox.y + stageBox.height / 2);
+      await E.mouse.down();
+      await E.mouse.move(stageBox.x + stageBox.width / 2 + 12, stageBox.y + stageBox.height / 2 - 10, { steps: 4 });
+      await E.mouse.up();
+      await E.locator("#crop-zoom").fill("1.4");
+      await E.locator("#crop-zoom").dispatchEvent("input");
+      await E.locator("#btn-crop-next").click();
+      await E.locator("#btn-photo-ok").waitFor({ state: "visible", timeout: 10000 });
+      const prev = await E.evaluate(async () => {
+        const img = document.getElementById("selfphoto-preview-rect");
+        const blob = await fetch(img.src).then((r) => r.blob());
+        const bmp = await createImageBitmap(blob);
+        return { type: blob.type, size: blob.size, w: bmp.width, h: bmp.height };
+      });
+      if (!/^image\/(webp|jpeg)$/.test(prev.type)) throw new Error("encoded type " + prev.type);
+      if (prev.h !== 600 || prev.w !== 500) throw new Error("encoded size " + prev.w + "x" + prev.h);
+      if (prev.size > 300 * 1024) throw new Error("encoded too big " + prev.size);
+      await E.locator("#btn-photo-ok").click();
+      await E.locator("#screen-standby").waitFor({ state: "visible", timeout: 10000 });
+
+      // 2) Live swap on Hanna's wall: only Elly's portrait fetched
+      await H.waitForFunction(() => window.__hannafonTest.wallInfo().items.find((i) => i.nr === 24)?.hasPhoto, null, { timeout: 10000 });
+      await H.waitForTimeout(800);
+      const first = mediaReqs.filter((u) => u.includes("/api/media/person/24."));
+      if (first.length !== 1) throw new Error("Hanna should fetch Elly's photo exactly once, got " + first.length);
+      if (mediaReqs.some((u) => u.includes("family.webp"))) throw new Error("family.webp must not be re-fetched on photo update");
+      const cfg1 = await fetch(`${API}/api/config`, { headers: codeHeader }).then((r) => r.json());
+      const ellyCfg = cfg1.people.find((p) => p.nr === 24);
+      if (!ellyCfg.photoUrl || !ellyCfg.photoVersion || ellyCfg.hasPhoto !== true) throw new Error("config missing Elly photo " + JSON.stringify({ u: ellyCfg.photoUrl, v: ellyCfg.photoVersion }));
+      const v1 = String(ellyCfg.photoVersion);
+
+      // 3) Versioned caching: refresh config (unchanged) -> 0 image bytes
+      mediaReqs.length = 0;
+      await H.evaluate(() => window.__hannafonTest.refreshConfig());
+      await H.waitForTimeout(800);
+      if (mediaReqs.length !== 0) throw new Error("unchanged refresh must not fetch images: " + mediaReqs.length);
+      const imgRes = await fetch(`${API}/api/media/${ellyCfg.photoUrl}?v=${v1}`, { headers: codeHeader });
+      const cc = imgRes.headers.get("cache-control") || "";
+      if (imgRes.status !== 200 || !/immutable/.test(cc) || !/^image\//.test(imgRes.headers.get("content-type") || "")) {
+        throw new Error("photo serving headers " + imgRes.status + " " + cc);
+      }
+      const noCode = await fetch(`${API}/api/media/${ellyCfg.photoUrl}?v=${v1}`);
+      if (noCode.status !== 401) throw new Error("photo without code must be 401, got " + noCode.status);
+
+      // 4) Rights checks
+      const devE = await E.evaluate(() => localStorage.getItem("hannafon-device-id"));
+      const devH = await H.evaluate(() => localStorage.getItem("hannafon-device-id"));
+      const body = file1.buffer;
+      const post = (headers) => fetch(`${API}/api/photo`, { method: "POST", headers, body }).then(async (r) => ({ status: r.status, json: await r.json().catch(() => ({})) }));
+      let r = await post({ "Content-Type": "image/jpeg", "X-Device-Id": devE, "X-Person-Nr": "24" });
+      if (r.status !== 401) throw new Error("upload without code must be 401, got " + r.status);
+      r = await post({ ...codeHeader, "Content-Type": "image/jpeg", "X-Device-Id": devE, "X-Person-Nr": "22" });
+      if (r.status !== 403) throw new Error("upload for another person must be 403, got " + r.status);
+      r = await post({ ...codeHeader, "Content-Type": "image/jpeg", "X-Device-Id": devH, "X-Person-Nr": "10" });
+      if (r.status !== 403) throw new Error("Hanna upload must be 403, got " + r.status);
+      r = await post({ ...codeHeader, "Content-Type": "image/jpeg", "X-Device-Id": "nicht-eingerichtet", "X-Person-Nr": "5" });
+      if (r.status !== 403) throw new Error("unregistered device must be 403, got " + r.status);
+      r = await post({ ...codeHeader, "Content-Type": "image/png", "X-Device-Id": devE, "X-Person-Nr": "24" });
+      if (r.status !== 415) throw new Error("png must be 415, got " + r.status);
+      r = await post({ ...codeHeader, "Content-Type": "image/webp", "X-Device-Id": devE, "X-Person-Nr": "24" });
+      if (r.status !== 415) throw new Error("jpeg bytes labelled webp must be 415, got " + r.status);
+      const big = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(301 * 1024)]);
+      r = await fetch(`${API}/api/photo`, { method: "POST", headers: { ...codeHeader, "Content-Type": "image/jpeg", "X-Device-Id": devE, "X-Person-Nr": "24" }, body: big }).then(async (x) => ({ status: x.status }));
+      if (r.status !== 413) throw new Error(">300 KB must be 413, got " + r.status);
+      // Hanna has no photo step and no "Mein Foto ändern"
+      if (await H.locator("#btn-change-photo").isVisible().catch(() => false)) throw new Error("Hanna must not see Mein Foto ändern");
+
+      // 5) Change later via Einstellungen → Mein Foto ändern
+      await E.locator("#btn-ring-settings").click();
+      await E.locator("#btn-change-photo").waitFor({ state: "visible", timeout: 5000 });
+      await E.locator("#btn-change-photo").click();
+      await E.locator("#screen-selfphoto").waitFor({ state: "visible", timeout: 5000 });
+      if (!(await E.locator("#btn-selfphoto-cancel").isVisible())) throw new Error("later change must allow Abbrechen");
+      mediaReqs.length = 0;
+      const file2 = await syntheticPortraitFile(E, 7);
+      await E.locator("#input-photo-gallery").setInputFiles(file2);
+      await E.locator("#selfphoto-crop").waitFor({ state: "visible", timeout: 10000 });
+      await E.locator("#btn-crop-next").click();
+      await E.locator("#btn-photo-ok").click();
+      await E.locator("#screen-standby").waitFor({ state: "visible", timeout: 10000 });
+      await H.waitForFunction((v) => String(window.__hannafonTest.photoState().versions[24] || "") !== v, v1, { timeout: 10000 });
+      await H.waitForTimeout(800);
+      const second = mediaReqs.filter((u) => u.includes("/api/media/person/24."));
+      if (second.length !== 1) throw new Error("changed photo must be fetched exactly once, got " + second.length);
+      if (mediaReqs.length !== 1) throw new Error("only the changed image may be fetched, got " + mediaReqs.length);
+      const v2 = String((await H.evaluate(() => window.__hannafonTest.photoState().versions[24])) || "");
+      if (!(Number(v2) > Number(v1))) throw new Error("photoVersion must increase " + v1 + " -> " + v2);
+
+      // 6) Offline upload: stored locally, retried automatically, user not blocked
+      const mCtx = await browser.newContext(phoneCtx);
+      const M = await mCtx.newPage();
+      await enterCode(M);
+      await M.locator('.setup-person-btn[data-nr="23"]').click();
+      await M.locator("#btn-setup-confirm-yes").click();
+      await M.locator("#screen-selfphoto").waitFor({ state: "visible", timeout: 8000 });
+      await M.locator("#input-photo-gallery").setInputFiles(await syntheticPortraitFile(M, 23));
+      await M.locator("#selfphoto-crop").waitFor({ state: "visible", timeout: 10000 });
+      await M.locator("#btn-crop-next").click();
+      await M.locator("#btn-photo-ok").waitFor({ state: "visible", timeout: 10000 });
+      await mCtx.setOffline(true);
+      await M.locator("#btn-photo-ok").click();
+      await M.locator("#screen-standby").waitFor({ state: "visible", timeout: 10000 });
+      await mCtx.setOffline(false);
+      await M.evaluate(() => window.__hannafonTest.retryPendingPhoto());
+      let mel = null;
+      for (let i = 0; i < 20 && !mel?.photoUrl; i++) {
+        await M.waitForTimeout(300);
+        const c = await fetch(`${API}/api/config`, { headers: codeHeader }).then((x) => x.json());
+        mel = c.people.find((p) => p.nr === 23 && p.selfPhoto);
+      }
+      if (!mel?.photoUrl) throw new Error("offline photo must be uploaded automatically once online");
+      results.push(`V2.0 self photo (mandatory step for guests, reload stays blocked, 500x600 ${prev.type} ${Math.round(prev.size / 1024)} KB, live swap on Hanna's wall with exactly 1 image fetch, unchanged refresh 0 image fetches, rights 401/403/413/415, photo GET needs code + immutable cache, Mein Foto ändern, offline retry)`);
+
+      for (const [pg, ctx] of [[E, eCtx], [M, mCtx], [H, hCtx]]) { await pg.close(); await ctx.close(); }
+    }
+
+    // V2.0: TURN — /api/config of the dev worker (no TURN secrets locally) lists STUN only;
+    // dummy-secret variants run in tests/turn.mjs on a separate local worker.
+    {
+      const c = await fetch("http://127.0.0.1:8787/api/config", { headers: { "X-Family-Code": familyCode } }).then((r) => r.json());
+      const ice = c.iceServers || [];
+      if (ice.length !== 2 || !ice.every((s) => String(s.urls).startsWith("stun:"))) throw new Error("without TURN secrets expected STUN only, got " + ice.length);
+      const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+      if (!/<video id="remote-video"[^>]*\splaysinline[^>]*webkit-playsinline/.test(html)) throw new Error("remote video needs playsinline + webkit-playsinline");
+      results.push("V2.0 TURN config without secrets = STUN only; remote video playsinline/webkit-playsinline");
+    }
+
+    // V2.0: family-code rotation on an isolated worker with dummy codes.
+    {
+      const { runRotationTests } = await import("./rotation.mjs");
+      results.push(await runRotationTests());
+    }
+
     // Structural push endpoint (no delivery assertion locally)
     const health = await fetch(HEALTH).then((r) => r.json());
-    if (!health.ok || health.version !== "V1.12") throw new Error("health/version");
-    results.push("worker health V1.12");
+    if (!health.ok || health.version !== "V2.0") throw new Error("health/version");
+    results.push("worker health V2.0");
 
     console.log("E2E OK:", results.join(", "));
     console.log("screenshots:", fs.readdirSync(shots).join(", "));

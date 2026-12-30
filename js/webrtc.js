@@ -100,6 +100,35 @@ export async function getLocalStream() {
   return stream;
 }
 
+// V2.0: prefer H.264, then VP8 (reliable hardware decoding on older iPads).
+export function preferVideoCodecs(pc) {
+  try {
+    if (typeof RTCRtpSender === "undefined" || typeof RTCRtpSender.getCapabilities !== "function") return;
+    const caps = RTCRtpSender.getCapabilities("video");
+    if (!caps?.codecs?.length) return;
+    const rank = (c) => {
+      const m = String(c.mimeType || "").toLowerCase();
+      if (m === "video/h264") return 0;
+      if (m === "video/vp8") return 1;
+      if (m === "video/rtx") return 2;
+      return 3;
+    };
+    const sorted = caps.codecs
+      .map((c, i) => ({ c, i }))
+      .sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i)
+      .map((x) => x.c);
+    for (const t of pc.getTransceivers()) {
+      const kind = t.receiver?.track?.kind || t.sender?.track?.kind;
+      if (kind && kind !== "video") continue;
+      if (typeof t.setCodecPreferences === "function") {
+        try { t.setCodecPreferences(sorted); } catch { /* ignore */ }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 export function createPeer(iceServers, localStream, { onIce, onTrack, onState }) {
   const pc = new RTCPeerConnection({ iceServers });
   if (localStream) {
@@ -109,12 +138,34 @@ export function createPeer(iceServers, localStream, { onIce, onTrack, onState })
   pc.onicecandidate = (e) => {
     if (e.candidate && onIce) onIce(e.candidate);
   };
+  // V2.0 iPad playback: collect ALL remote tracks of this peer into ONE
+  // MediaStream (some WebKit versions deliver audio and video separately or
+  // without an associated stream).
+  const remote = new MediaStream();
+  pc._remoteStream = remote;
   pc.ontrack = (e) => {
-    if (onTrack) onTrack(e.streams[0] || new MediaStream([e.track]));
+    const incoming = e.streams && e.streams[0] ? e.streams[0].getTracks() : [];
+    for (const t of [e.track, ...incoming]) {
+      if (t && !remote.getTracks().includes(t)) remote.addTrack(t);
+    }
+    if (onTrack) onTrack(remote, e.track);
   };
-  pc.onconnectionstatechange = () => {
-    if (onState) onState(pc.connectionState);
+  let iceFallback = null;
+  const report = (s) => { if (onState) onState(s); };
+  pc.onconnectionstatechange = () => report(pc.connectionState);
+  // V2.0: some iPadOS versions report ICE "connected"/"completed" but leave
+  // connectionState behind; after 1.5 s treat that as connected.
+  pc.oniceconnectionstatechange = () => {
+    const ice = pc.iceConnectionState;
+    clearTimeout(iceFallback);
+    if ((ice === "connected" || ice === "completed") && pc.connectionState !== "connected") {
+      iceFallback = setTimeout(() => {
+        const still = pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed";
+        if (still && pc.connectionState !== "connected" && pc.connectionState !== "closed") report("connected");
+      }, 1500);
+    }
   };
+  preferVideoCodecs(pc);
   pc._pendingIce = pending;
   return pc;
 }

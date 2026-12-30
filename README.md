@@ -1,6 +1,6 @@
 # Hannafon
 
-Lokale PWA für Familien-Videoanrufe (V1.12). Vanilla HTML, CSS und JavaScript.
+Lokale PWA für Familien-Videoanrufe (V2.0). Vanilla HTML, CSS und JavaScript.
 
 Live-Test (GitHub Pages + Cloudflare Worker):
 https://muellkuebel.github.io/hannafon/
@@ -26,7 +26,7 @@ npm run test:e2e
 
 ## Hinweise
 
-- Service-Worker-Cache: `hannafon-v1.11`
+- Service-Worker-Cache: `hannafon-v2.0`
 - Verstecktes Zurücksetzen: die obere rechte Ecke fünf Sekunden gedrückt halten (unsichtbare Fläche, seit V1.06 ohne sichtbaren Hannafon-Schriftzug; löscht auch den Familien-Code). Bei offenem Adressbuch nicht erreichbar.
 - Empfänger können unten auf Standby „Dieses Gerät trennen“ tippen: nur dieses Gerät, der Familien-Code bleibt
 - Mehrere Geräte pro Person: jedes Gerät hat eine eigene ID, ein Anruf klingelt überall, das erste Annehmen gewinnt
@@ -53,3 +53,8 @@ npm run test:e2e
 - Zoom-Karte (V1.11): „Anrufen“ steht genau in der Bildschirmmitte, „Noch jemanden dazu“ direkt rechts daneben (auf schmalen Handys direkt darunter), „Zum Foto“ unten links. In der Gruppenauswahl bleibt „Abbrechen“ unten rechts.
 - Foto-Fortsetzung (V1.11): Links und rechts neben dem Foto liegt je 1,5 Fotobreiten „Garten“ (Hecke/Bäume, Rasen, Sandweg), der beim Laden im Speicher aus den personenfreien äußersten Randstreifen des Fotos erzeugt wird (Bandfarben + Laubstruktur + leichte Unschärfe; Spalten mit Haut-/Kleidungstönung werden verworfen). Ersetzt die gespiegelten Fotokopien von V1.06, die beim Antippen der äußeren Personen gespiegelte Familienmitglieder und Kanten zeigten. Oben/unten bleibt gespiegelt (dort nur Bäume/Rasen sichtbar). Nichts davon wird gespeichert oder hochgeladen; Antippflächen und Personenpositionen auf dem echten Foto sind unverändert.
 - Erreichbarkeit (V1.12): Jedes Gerät schickt alle 25 s ein „ping“, die Cloudflare-Kante antwortet „pong“ (weckt das Durable Object nicht; verhindert das Schließen nach ~100 s Stille). Kommt binnen 8 s nichts zurück oder war die Seite eingefroren (Herzschlag viel zu spät), wird die Verbindung neu aufgebaut – der Worker spielt einen noch klingelnden Anruf beim „hello“ erneut ab. Nachrichten, die während des Neuverbindens gesendet werden (z. B. „Anrufen“ direkt nach dem Öffnen), werden zwischengespeichert statt verworfen. Neu verbinden auch bei „online“/Fokus. Ist vom Angerufenen kein lebendes Gerät verbunden, sieht der Anrufer „… ist gerade nicht verbunden. Es klingelt, sobald … wieder online ist.“; sobald ein Gerät zurück ist, klingelt es dort und der Anrufer sieht wieder „Warten auf …“. Hannas iPad hält bei offener App den Bildschirm wach (Screen Wake Lock).
+- Museumsgalerie-Wand (V2.0): Statt des großen Familienfotos hängen alle 20 anrufbaren Familienmitglieder (in der Einrichtung alle 21 inkl. Hanna) als gerahmte Porträts in einer Salonhängung auf einer warmen Museumswand (6 Rahmenstile: Nussbaum, Antik-Gold, Espresso, Ornament-Bronze, Creme-Gold, Eiche; 4 Passepartouts; verschiedene Größen, Hochformat/Quadrat/Oval, leichte Höhenversätze; Museumsschilder mit Namen darunter). Auf dem iPad im Querformat passen alle 20 Rahmen ohne Scrollen auf den Bildschirm; hochkant und auf dem iPhone scrollt die Wand flüssig. Ein Tipp auf einen Rahmen rückt das Porträt groß ins Rampenlicht („Anrufen“ mittig, „+ Noch jemanden dazu“ rechts daneben bzw. auf Handys darunter, „Zur Wand“ unten links). Die Beschriftung „Zum Foto“ heißt jetzt überall „Zur Wand“ (in der Gruppenauswahl weiterhin „Abbrechen“ ohne Icon).
+- Selbst-Foto (V2.0): Nach „Wer bist du?“ wählen alle außer Hanna ein eigenes Foto (Kamera oder Galerie), schneiden es zu und bestätigen mit „Passt so“. Später änderbar über „Einstellungen“ → „Mein Foto ändern“. Das Foto wird im Browser auf 500×600 verkleinert (WebP, sonst JPEG) und im Durable Object gespeichert, nie in GitHub. Hannas Wand tauscht nur dieses eine Bild live aus.
+- TURN (V2.0): `/api/config` liefert STUN plus TURN aus den Worker-Secrets `TURN_URL` (kommagetrennt), `TURN_USER`, `TURN_PASS`, optional Cloudflare Realtime TURN (`CF_TURN_KEY_ID`, `CF_TURN_API_TOKEN`, Vorrang). Ohne Secrets nur STUN. Vor jedem Anruf wird die Konfiguration frisch geladen (2 s Timeout).
+- Nur eingerichtete Personen (V2.0): Hanna sieht auf der Museumswand und im Adressbuch nur Personen, die Hannafon eingerichtet haben. Die Wand passt sich automatisch an 0–21 Personen an.
+- Familiencode wechseln (V2.0): Hannas bereits registriertes Gerät stellt sich über sein Gerätegeheimnis automatisch um; das Durable Object speichert nur dessen Hash. Gäste geben den neuen Code einmal ein und bleiben dieselbe Person. VAPID und Push-Abos bleiben unverändert. Test: `npm run test:rotation`.

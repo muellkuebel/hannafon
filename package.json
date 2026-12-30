@@ -1,6 +1,6 @@
 {
   "name": "hannafon",
-  "version": "1.12.0",
+  "version": "2.0.0",
   "description": "Hannafon local PWA. Family photo, masks, crops and names are not in this repository.",
   "main": "index.js",
   "directories": {
@@ -11,7 +11,8 @@
     "sync-hash": "node scripts/sync-family-hash.mjs",
     "test:e2e": "node tests/e2e.mjs",
     "generate-assets": "python3 scripts/generate-assets.py",
-    "generate-ringtone": "python3 scripts/generate-ringtone.py"
+    "generate-ringtone": "python3 scripts/generate-ringtone.py",
+    "test:rotation": "node tests/rotation.mjs"
   },
   "keywords": [],
   "author": "",

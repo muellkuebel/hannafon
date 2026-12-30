@@ -26,6 +26,7 @@ let silentEl = null;
 let listenersBound = false;
 let keepEl = null;
 let ringEl = null;
+let ringSrc = "./sounds/ringtone.m4a";
 let mediaBlessed = false; // keep-alive + ringtone elements played once inside a gesture
 let callActive = false;
 let ringFilePlaying = false;
@@ -58,7 +59,7 @@ function audioEl(id, src, loop) {
 
 function ensureMediaEls() {
   if (!keepEl || !keepEl.isConnected) keepEl = audioEl("keepalive-audio", "./sounds/keepalive.m4a", true);
-  if (!ringEl || !ringEl.isConnected) ringEl = audioEl("ringtone-audio", "./sounds/ringtone.m4a", true);
+  if (!ringEl || !ringEl.isConnected) ringEl = audioEl("ringtone-audio", ringSrc, true);
 }
 
 async function tryPlay(el) {
@@ -102,6 +103,25 @@ function keepAliveRunning() {
 // V1.11: switch the keep-alive loop on/off for this device. Off stops it at
 // once. On starts it right away when called inside a tap (the settings toggle,
 // "Das bin ich"); otherwise the next tap starts it.
+// V2.0: host iPad (Hanna) plays her own retro trill ringtone while guests keep
+// the standard ringtone. Switching resets the blessed flag so the new file primes.
+export function setRingtoneSrc(src) {
+  const next = src || "./sounds/ringtone.m4a";
+  if (ringSrc === next && ringEl && ringEl.getAttribute("src") === next) return;
+  ringSrc = next;
+  if (ringEl) {
+    if (!ringing) {
+      ringEl.pause();
+      ringEl.setAttribute("src", next);
+      try { ringEl.load(); } catch { /* ignore */ }
+      mediaBlessed = false;
+    } else {
+      ringEl.setAttribute("src", next);
+    }
+  }
+  note("ring-src:" + next);
+}
+
 export async function setKeepAliveAllowed(on) {
   keepAllowed = !!on;
   ensureMediaEls();
@@ -159,6 +179,11 @@ function stopRingFile() {
   } catch {
     /* ignore */
   }
+}
+
+// V2.0: shared, gesture-unlocked context (remote audio fallback on iPad).
+export function sharedAudioContext() {
+  return getCtx();
 }
 
 function getCtx() {
@@ -257,6 +282,7 @@ export function audioDebug() {
     keepAlive: keepAliveRunning(),
     keepAliveSrc: keepEl.getAttribute("src"),
     ringFilePlaying,
+    ringSrc: ringEl?.getAttribute("src") || ringSrc,
     ringPaused: ringEl.paused,
     ringSrc: ringEl.getAttribute("src"),
     toneLoop: !!timer,

@@ -5,12 +5,18 @@ import {
   STORAGE_DEVICE,
   MEDIA_CACHE,
   normalizeCode,
+  credential,
+  isHostSession,
+  STORAGE_HOST_SECRET,
+  STORAGE_CODE_RENEWAL,
   isHostPerson,
   isTappable,
   getDeviceId,
+  apiOrigin,
 } from "./config.js";
 import {
   auth,
+  codeHeaders,
   loadConfig,
   mediaUrl,
   clearMediaCache,
@@ -19,7 +25,21 @@ import {
   postUnsubscribe,
   postPushTest,
   urlBase64ToUint8Array,
+  onUnauthorized,
+  enrollHostDevice,
+  recoverHostSession,
+  checkAuth,
+  reportUnauthorized,
 } from "./api.js";
+import {
+  decodeImageFile,
+  sourceSize,
+  encodeCrop,
+  uploadPhoto,
+  savePendingPhoto,
+  loadPendingPhoto,
+  clearPendingPhoto,
+} from "./photo.js";
 import { Signaling } from "./signaling.js";
 import {
   getLocalStream,
@@ -38,6 +58,7 @@ import {
 } from "./webrtc.js";
 import {
   startRingtone,
+  sharedAudioContext,
   stopRingtone,
   unlockAudio,
   isAudioUnlocked,
@@ -48,6 +69,7 @@ import {
   audioDebug,
   setKeepAliveAllowed,
   isKeepAliveAllowed,
+  setRingtoneSrc,
 } from "./audio.js";
 
 const $ = (id) => document.getElementById(id);
@@ -57,19 +79,37 @@ const STORAGE_MISSED = "hannafon-missed-v1";
 // V1.11: per-device choice of a guest: "1" = keep the quiet background sound
 // running (custom ringtone can ring), anything else = off (default).
 const STORAGE_KEEPALIVE = "hannafon-ring-keepalive";
+const STORAGE_REGISTERED = "hannafon-registered-v1";
 
 const ui = {
+  onboardDevice: $("screen-onboard-device"),
+  onboardGuide: $("screen-onboard-guide"),
+  setupList: $("screen-setup-list"),
+  setupPeopleList: $("setup-people-list"),
+  setupConfirmSheet: $("setup-confirm-sheet"),
+  setupConfirmAvatar: $("setup-confirm-avatar"),
+  setupConfirmTitle: $("setup-confirm-title"),
+  selfPhoto: $("screen-selfphoto"),
+  btnSetupConfirmYes: $("btn-setup-confirm-yes"),
+  btnSetupConfirmNo: $("btn-setup-confirm-no"),
+  btnChooseIphone: $("btn-choose-iphone"),
+  btnChooseAndroid: $("btn-choose-android"),
+  btnSkipOnboard: $("btn-skip-onboard"),
+  guideTitle: $("guide-title"),
+  guideSteps: $("guide-steps"),
+  btnPwaInstall: $("btn-pwa-install"),
+  btnGuideContinue: $("btn-guide-continue"),
+  btnGuideBack: $("btn-guide-back"),
+  btnCodeBackGuide: $("btn-code-back-guide"),
   code: $("screen-code"),
   photo: $("screen-photo"),
   standby: $("screen-standby"),
   incoming: $("screen-incoming"),
   call: $("screen-call"),
   stage: $("photo-stage"),
-  stack: $("photo-stack"),
   sharp: $("photo-sharp"),
-  blur: $("photo-blur"),
-  blurFill: $("photo-blur-fill"),
-  hits: $("hit-layer"),
+  wall: $("gallery-wall"),
+  wallCanvas: $("gallery-canvas"),
   greeting: $("greeting"),
   greet1: $("greeting-line1"),
   greet2: $("greeting-line2"),
@@ -173,12 +213,22 @@ const state = {
   select: null,
   group: null,
   pendingGroup: null,
+  // V2.0: registered devices (grayed-out until configured), per-person photo URLs, onboarding
+  registeredNrs: new Set(),
+  registeredKnown: false,
+  personPhotoUrls: new Map(),
+  loadedSharpKey: "",
+  loadedPersonPhotoKeys: new Map(),
+  configFp: "",
+  lastConfigCheck: 0,
+  onboardPlatform: null,
+  pendingSetupPerson: null,
 };
 
 function showScreen(name) {
   const incomingUsesIcon = name === "incoming" && !!state.incomingShowHostIcon;
   const showPhoto = name === "photo" || (name === "incoming" && !incomingUsesIcon);
-  for (const key of ["code", "photo", "standby", "incoming", "call"]) {
+  for (const key of ["onboardDevice", "onboardGuide", "code", "setupList", "selfPhoto", "photo", "standby", "incoming", "call"]) {
     const el = ui[key];
     const on = key === name || (key === "photo" && showPhoto);
     el.classList.toggle("hidden", !on);
@@ -220,7 +270,7 @@ function updateCornerButtons() {
   // exactly centred with "Noch jemanden dazu" right beside it.
   ui.btnBackPhoto.classList.toggle("at-left", zoomed && !cancelMode && state.mode === "host");
   const backLabel = ui.btnBackPhoto.querySelector(".back-label");
-  const wantLabel = cancelMode ? "Abbrechen" : "Zum Foto";
+  const wantLabel = cancelMode ? "Abbrechen" : "Zur Wand";
   if (backLabel && backLabel.textContent !== wantLabel) backLabel.textContent = wantLabel;
   ui.btnBackPhoto.setAttribute("aria-label", wantLabel);
   show(ui.btnAddressbook, canBook);
@@ -248,16 +298,32 @@ const AVATAR_TINTS = ["#6a8f6b", "#3d6b7a", "#8a5a4a", "#7a6a3d", "#5a5f8a", "#8
 
 function paintAvatar(el, person) {
   const letter = el.querySelector(".ab-letter");
-  letter.textContent = String(person.name || "?").trim().charAt(0).toUpperCase();
-  el.style.background = AVATAR_TINTS[Number(person.nr) % AVATAR_TINTS.length];
+  const initial = String(person.name || "?").trim().charAt(0).toUpperCase();
+  if (letter) letter.textContent = initial;
+  const tint = AVATAR_TINTS[Number(person.nr) % AVATAR_TINTS.length];
+  el.style.background = `radial-gradient(circle at 35% 30%, color-mix(in srgb, ${tint} 76%, #fff), ${tint})`;
+  el.style.backgroundImage = "";
+  el.classList.remove("has-photo");
+  const customUrl = state.personPhotoUrls.get(Number(person.nr));
+  if (customUrl) {
+    el.style.background = tint;
+    el.style.backgroundImage = `url("${customUrl}")`;
+    el.style.backgroundSize = "cover";
+    el.style.backgroundPosition = "center 25%";
+    el.style.backgroundRepeat = "no-repeat";
+    el.classList.add("has-photo");
+    return;
+  }
+  if (person.hasPhoto === false) return;
   // Round face crop from the already loaded (code-gated) family photo.
   const photo = state.config?.photo;
   const src = ui.sharp?.currentSrc || ui.sharp?.src;
   if (!photo || !src || !ui.sharp.naturalWidth) return;
   const f = origToPhoto(person, photo);
   if (!(f.r > 0)) return;
-  const size = el.getBoundingClientRect().width || 52;
+  const size = el.offsetWidth || el.getBoundingClientRect().width || 52;
   const k = size / (f.r * 2.5); // face fills most of the circle
+  el.style.background = tint;
   el.style.backgroundImage = `url("${src}")`;
   el.style.backgroundSize = `${photo.width * k}px ${photo.height * k}px`;
   el.style.backgroundPosition = `${size / 2 - f.x * k}px ${size / 2 - f.y * k}px`;
@@ -341,26 +407,42 @@ function renderAddressbook() {
   ui.abTitle.textContent = missedMode ? "Verpasste Anrufe" : "Adressbuch";
   ui.addressbook.setAttribute("aria-label", missedMode ? "Verpasste Anrufe" : "Adressbuch");
   ui.addressbook.classList.toggle("is-missed", missedMode);
-  const rows = missedMode ? missedPeople() : addressbookPeople().map((p) => ({ person: p }));
-  show(ui.abEmpty, missedMode && rows.length === 0);
+  const rows = missedMode
+    ? missedPeople()
+    : addressbookPeople()
+        .filter((p) => state.mode !== "host" || isPersonRegistered(p.nr))
+        .map((p) => ({ person: p }));
+  ui.abEmpty.textContent = missedMode ? "Keine verpassten Anrufe" : "Noch hat sich niemand aus deiner Familie eingerichtet.";
+  show(ui.abEmpty, rows.length === 0);
   for (const entry of rows) {
     const p = entry.person;
     const row = ui.abRowTpl.content.firstElementChild.cloneNode(true);
     row.dataset.nr = String(p.nr);
     row.querySelector(".ab-name").textContent = p.name;
     const meta = row.querySelector(".ab-meta");
+    const reg = missedMode || isPersonRegistered(p.nr);
     if (missedMode) {
       meta.textContent = missedLine(entry);
       row.dataset.count = String(entry.count);
       show(meta, true);
+    } else if (!reg) {
+      row.classList.add("is-unregistered");
+      meta.textContent = "Noch nicht eingerichtet";
+      show(meta, true);
     }
     const btn = row.querySelector(".ab-call");
     btn.dataset.nr = String(p.nr);
-    btn.setAttribute("aria-label", `${p.name} anrufen`);
-    btn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      callFromAddressbook(p);
-    });
+    btn.setAttribute("aria-label", reg ? `${p.name} anrufen` : `${p.name} noch nicht eingerichtet`);
+    if (!reg) {
+      btn.disabled = true;
+      btn.setAttribute("aria-disabled", "true");
+    } else {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        warmRemotePlayback();
+        callFromAddressbook(p);
+      });
+    }
     ui.abList.appendChild(row);
   }
   for (const row of ui.abList.querySelectorAll(".ab-row")) {
@@ -447,625 +529,747 @@ function photoLayout(viewW, viewH, photoW, photoH) {
 }
 
 function origToPhoto(p, photo) {
+  if (!p || p.hasPhoto === false || !(Number(p.r) > 0)) return { x: 0, y: 0, r: 0 };
   const sx = photo.width / photo.original[0];
   const sy = photo.height / photo.original[1];
   return { x: p.cx * sx, y: p.cy * sy, r: p.r * sx };
 }
 
-// V1.06: pinch/pan of the family photo only on phones in portrait (receivers,
-// contain layout, so every head can be reached). iPad and iPad mini (any
-// orientation, host Hanna) get no pinch: the photo always shows as laid out;
-// tapping a face still zooms to that person.
+// ===========================================================================
+// V2.0 Museum Gallery Wall (Salonhängung) + True Smooth Frame Zoom
+// ===========================================================================
+
+// Curated per-person frame, passepartout, size/shape, and vertical offset so
+// the wall looks like a hand-hung museum gallery (never a uniform grid).
+const GALLERY_STYLES = {
+  15: { frame: "walnut",     mat: "wide",    size: "hero",    dy: -4 }, // Anja
+   9: { frame: "gold",       mat: "classic", size: "tall",    dy:  5 }, // Anna-Sophia
+  11: { frame: "cream-gold", mat: "double",  size: "std",     dy: -6 }, // Dagmar
+  22: { frame: "espresso",   mat: "wide",    size: "hero",    dy:  4 }, // Daniel
+  17: { frame: "ornate",     mat: "classic", size: "oval",    dy: -5 }, // Elena
+  24: { frame: "cream-gold", mat: "classic", size: "tall",    dy:  5 }, // Elly (no photo yet)
+  10: { frame: "ornate",     mat: "wide",    size: "hero",    dy:  0 }, // Hanna (setup only)
+  21: { frame: "oak",        mat: "linen",   size: "compact", dy:  6 }, // Hannah
+  18: { frame: "walnut",     mat: "double",  size: "square",  dy: -3 }, // Helene
+   2: { frame: "espresso",   mat: "classic", size: "std",     dy:  5 }, // Helmut
+  20: { frame: "oak",        mat: "wide",    size: "hero",    dy: -5 }, // Johannes
+  16: { frame: "gold",       mat: "linen",   size: "compact", dy:  4 }, // Katy
+  14: { frame: "walnut",     mat: "classic", size: "tall",    dy: -6 }, // Lars
+  13: { frame: "cream-gold", mat: "wide",    size: "oval",    dy:  5 }, // Luisa
+   1: { frame: "ornate",     mat: "double",  size: "hero",    dy: -3 }, // Maria
+  23: { frame: "espresso",   mat: "linen",   size: "std",     dy:  6 }, // Melanie
+   4: { frame: "gold",       mat: "double",  size: "square",  dy: -4 }, // Regine
+   8: { frame: "walnut",     mat: "wide",    size: "tall",    dy:  5 }, // Sebastian
+   6: { frame: "oak",        mat: "classic", size: "std",     dy: -5 }, // Stefan
+   5: { frame: "cream-gold", mat: "linen",   size: "compact", dy:  4 }, // Tim
+   3: { frame: "gold",       mat: "wide",    size: "oval",    dy: -4 }, // Tobias
+  19: { frame: "espresso",   mat: "double",  size: "hero",    dy:  3 }, // Vincent
+};
+const DEFAULT_FRAME = { frame: "walnut", mat: "classic", size: "std", dy: 0 };
+
+function galleryStyleFor(nr) {
+  return GALLERY_STYLES[Number(nr)] || DEFAULT_FRAME;
+}
+
+// Setup mode shows all 22 tappable people (including Hanna #10); host mode
+// shows the 21 callable family members (never #10, #7, or #12).
+function wallPeople() {
+  const cfg = state.config;
+  if (!cfg) return [];
+  if (state.mode === "setup") {
+    return (cfg.people || [])
+      .filter((p) => p && isTappable(p))
+      .slice()
+      .sort((a, b) => String(a.name).localeCompare(String(b.name), "de"));
+  }
+  const all = addressbookPeople();
+  // V2.0: Hanna only sees people who have already set up the app.
+  if (state.mode === "host") return all.filter((p) => isPersonRegistered(p.nr));
+  return all;
+}
+
 function pinchAllowed() {
-  const layout = state.layout;
-  if (!layout?.contain) return false;
-  const w = ui.stage.clientWidth || window.innerWidth;
-  const h = ui.stage.clientHeight || window.innerHeight;
-  return Math.min(w, h) < 600;
+  return false;
+}
+
+// Warm museum studio portrait placeholder (for people without a photo yet, e.g. Elly).
+const PLACEHOLDER_PALETTES = [
+  { bg1: "#7B6878", bg2: "#50404E", bust: "#9E6D6B", head: "#F3E3CF", ink: "#4E342A" },
+  { bg1: "#687D70", bg2: "#44564B", bust: "#B87A57", head: "#F3E3CF", ink: "#3F2C22" },
+  { bg1: "#5E7485", bg2: "#3B4E5C", bust: "#7C647E", head: "#F3E3CF", ink: "#3A2B24" },
+  { bg1: "#8C7662", bg2: "#5E4D3E", bust: "#5A7D74", head: "#F3E3CF", ink: "#422E22" },
+];
+
+function placeholderPortraitSvg(person) {
+  const pal = PLACEHOLDER_PALETTES[Number(person.nr) % PLACEHOLDER_PALETTES.length];
+  const initial = String(person.name || "?").trim().charAt(0).toUpperCase().replace(/[<>&"]/g, "");
+  const gid = `phg-${Number(person.nr) || 0}`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 240" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+    <defs>
+      <radialGradient id="${gid}" cx="50%" cy="36%" r="68%">
+        <stop offset="0%" stop-color="${pal.bg1}"/>
+        <stop offset="100%" stop-color="${pal.bg2}"/>
+      </radialGradient>
+    </defs>
+    <rect width="200" height="240" fill="url(#${gid})"/>
+    <ellipse cx="100" cy="238" rx="72" ry="70" fill="${pal.bust}" opacity="0.92"/>
+    <circle cx="100" cy="100" r="42" fill="${pal.head}" opacity="0.95"/>
+    <circle cx="100" cy="100" r="42" fill="none" stroke="rgba(255,250,242,0.35)" stroke-width="2"/>
+    <text x="100" y="116" text-anchor="middle" font-family="Fraunces, Georgia, serif" font-size="48" font-weight="600" fill="${pal.ink}">${initial}</text>
+  </svg>`;
+}
+
+function paintPortrait(el, person, shape = "std") {
+  if (!el || !person) return;
+  const ph = el.querySelector(".frame-placeholder");
+  if (ph && !ph.dataset.painted) {
+    ph.innerHTML = placeholderPortraitSvg(person);
+    ph.dataset.painted = "1";
+  }
+  el.style.backgroundColor = AVATAR_TINTS[Number(person.nr) % AVATAR_TINTS.length];
+  const customUrl = state.personPhotoUrls.get(Number(person.nr));
+  if (customUrl) {
+    el.style.backgroundImage = `url("${customUrl}")`;
+    el.style.backgroundSize = "cover";
+    el.style.backgroundPosition = "center 25%";
+    el.classList.add("has-photo");
+    return;
+  }
+  if (person.hasPhoto === false) {
+    el.style.backgroundImage = "";
+    el.classList.remove("has-photo");
+    return;
+  }
+  const photo = state.config?.photo;
+  const src = ui.sharp?.currentSrc || ui.sharp?.src;
+  if (!photo || !src || !ui.sharp.naturalWidth) return;
+  const f = origToPhoto(person, photo);
+  if (!(f.r > 0)) {
+    el.style.backgroundImage = "";
+    el.classList.remove("has-photo");
+    return;
+  }
+  // Use unscaled layout dimensions (offsetWidth/Height) so zooming the canvas
+  // never distorts background-size or background-position.
+  const pw = el.offsetWidth || el.getBoundingClientRect().width || 110;
+  const phh = el.offsetHeight || el.getBoundingClientRect().height || (shape === "square" ? 110 : 132);
+  // Generous head-and-shoulders framing centered on the face.
+  const k = shape === "square"
+    ? Math.max(pw / (f.r * 3.3), phh / (f.r * 3.3))
+    : shape === "oval"
+      ? Math.max(pw / (f.r * 3.2), phh / (f.r * 4.1))
+      : Math.max(pw / (f.r * 3.4), phh / (f.r * 4.4));
+  const bgW = photo.width * k;
+  const bgH = photo.height * k;
+  const anchorY = shape === "square" || shape === "oval" ? 0.43 : 0.40;
+  const bx = Math.min(0, Math.max(pw - bgW, pw * 0.5 - f.x * k));
+  const by = Math.min(0, Math.max(phh - bgH, phh * anchorY - f.y * k));
+  el.style.backgroundImage = `url("${src}")`;
+  el.style.backgroundSize = `${bgW}px ${bgH}px`;
+  el.style.backgroundPosition = `${bx}px ${by}px`;
+  el.classList.add("has-photo");
+}
+
+function paintAllWallPortraits() {
+  if (!ui.wallCanvas) return;
+  for (const item of ui.wallCanvas.querySelectorAll(".wall-item")) {
+    const p = personByNr(item.dataset.nr);
+    const st = galleryStyleFor(item.dataset.nr);
+    if (p) paintPortrait(item.querySelector(".frame-art"), p, st.size);
+  }
+}
+
+// V2.0: Registered contacts (grayed-out & non-tappable until configured).
+function loadRegisteredCache() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORAGE_REGISTERED) || "null");
+    if (Array.isArray(raw)) {
+      state.registeredNrs = new Set(raw.map(Number).filter((n) => n > 0));
+      state.registeredKnown = true;
+    }
+  } catch {
+    /* ignore */
+  }
+}
+loadRegisteredCache();
+
+function isPersonRegistered(nr) {
+  if (state.mode === "setup" || !state.registeredKnown) return true;
+  return state.registeredNrs.has(Number(nr));
+}
+
+function setRegisteredNrs(nrs) {
+  if (!Array.isArray(nrs)) return;
+  const clean = [...new Set(nrs.map(Number).filter((n) => n > 0))].sort((a, b) => a - b);
+  state.registeredNrs = new Set(clean);
+  state.registeredKnown = true;
+  try {
+    localStorage.setItem(STORAGE_REGISTERED, JSON.stringify(clean));
+  } catch {
+    /* ignore */
+  }
+  syncWallRegistered();
+  if (state.mode === "host") queueHostWallUpdate();
+  if (ui.addressbook && !ui.addressbook.hidden && state.bookMode === "all") renderAddressbook();
+}
+
+function syncWallRegistered() {
+  if (!ui.wallCanvas) return;
+  for (const item of ui.wallCanvas.querySelectorAll(".wall-item")) {
+    const nr = Number(item.dataset.nr);
+    // Hanna's wall never shows grayed-out people; a removed frame stays as it is
+    // only while she is zoomed in and disappears after zooming out.
+    const reg = state.mode === "host" ? true : isPersonRegistered(nr);
+    item.classList.toggle("is-unregistered", !reg);
+    item.disabled = !reg;
+    if (!reg) {
+      item.setAttribute("aria-disabled", "true");
+      item.tabIndex = -1;
+    } else {
+      item.removeAttribute("aria-disabled");
+      item.removeAttribute("tabindex");
+    }
+  }
+  // If zoomed or selected on someone who just disconnected their last device:
+  if (state.zoomed && state.mode !== "setup" && !isPersonRegistered(state.zoomed.nr)) {
+    unzoom();
+  }
+  if (state.select) {
+    const kept = state.select.nrs.filter((nr) => isPersonRegistered(nr));
+    if (kept.length !== state.select.nrs.length) {
+      if (kept.length === 0) clearSelectMode();
+      else {
+        state.select.nrs = kept;
+        renderSelection();
+      }
+    }
+  }
+}
+
+function syncWallSelection() {
+  if (!ui.wallCanvas) return;
+  const chosen = new Set(state.select?.nrs || []);
+  for (const item of ui.wallCanvas.querySelectorAll(".wall-item")) {
+    const on = chosen.has(Number(item.dataset.nr));
+    item.classList.toggle("is-selected", on);
+    if (state.select) item.setAttribute("aria-pressed", on ? "true" : "false");
+    else item.removeAttribute("aria-pressed");
+  }
+}
+
+const CHECK_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>`;
+
+function buildFrameItem(person) {
+  const st = galleryStyleFor(person.nr);
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = `wall-item frame-${st.frame} mat-${st.mat} sz-${st.size}`;
+  btn.dataset.nr = String(person.nr);
+  btn.dataset.frame = st.frame;
+  btn.dataset.mat = st.mat;
+  btn.dataset.size = st.size;
+  btn.style.setProperty("--dy", `${st.dy}px`);
+  btn.setAttribute("aria-label", person.name);
+  btn.innerHTML =
+    `<span class="frame-outer">` +
+      `<span class="frame-mat">` +
+        `<span class="frame-art"><span class="frame-placeholder"></span></span>` +
+      `</span>` +
+      `<span class="frame-check" aria-hidden="true">${CHECK_SVG}</span>` +
+    `</span>` +
+    `<span class="frame-plaque"></span>`;
+  btn.querySelector(".frame-plaque").textContent = person.name;
+  btn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (state.mode !== "setup" && !isPersonRegistered(person.nr)) return;
+    if (state.select) toggleSelect(person);
+    else onPersonTap(person);
+  });
+  return btn;
+}
+
+let wallRenderKey = "";
+let wallRebuilds = 0;
+let hostWallPending = false;
+let hostWallTimer = 0;
+
+function wallKey(people = wallPeople()) {
+  return `${state.mode}:${people.map((p) => p.nr).join(",")}`;
+}
+
+function hostWallHeld() {
+  return state.mode === "host" && (!!state.zoomed || !!hostWallTimer) && wallRenderKey.startsWith("host:");
+}
+
+function queueHostWallUpdate() {
+  if (!ui.wallCanvas || !state.config || state.mode !== "host") return;
+  if (!wallRenderKey.startsWith("host:")) return; // goHome renders the host wall
+  if (wallKey() === wallRenderKey) {
+    if (!hostWallTimer) hostWallPending = false;
+    return;
+  }
+  if (hostWallHeld()) {
+    hostWallPending = true;
+    return;
+  }
+  hostWallPending = false;
+  renderGalleryWall(false, { animate: true });
+}
+
+function flushHostWallUpdate() {
+  clearTimeout(hostWallTimer);
+  hostWallTimer = 0;
+  if (state.zoomed || state.mode !== "host") return;
+  hostWallPending = false;
+  if (state.config && wallRenderKey.startsWith("host:") && wallKey() !== wallRenderKey) {
+    renderGalleryWall(false, { animate: true });
+  }
+}
+
+const WALL_BASE = {
+  hero: { w: 142, mini: 126, r: 4.7 / 4 },
+  tall: { w: 122, mini: 110, r: 3.9 / 3 },
+  std: { w: 132, mini: 118, r: 4.7 / 4 },
+  compact: { w: 118, mini: 106, r: 4.6 / 4 },
+  square: { w: 134, mini: 120, r: 1 },
+  oval: { w: 126, mini: 114, r: 4.9 / 4 },
+};
+
+function splitWallRows(n, rows) {
+  const out = [];
+  // Upper rows get the smaller count: a balanced, slightly pyramid-like hanging.
+  for (let i = 0; i < rows; i++) out.push(Math.floor(n / rows) + (i >= rows - (n % rows) ? 1 : 0));
+  return out;
+}
+
+function wallAvailable() {
+  const cs = getComputedStyle(ui.wallCanvas);
+  const width = ui.wall?.clientWidth || window.innerWidth;
+  const height = ui.wall?.clientHeight || window.innerHeight;
+  return {
+    w: Math.min(width, window.innerWidth) - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0),
+    h: Math.min(height, window.innerHeight) - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0),
+  };
+}
+
+function wallGaps(rows, n) {
+  if (n <= 3) return { col: 56, row: 28 };
+  if (rows === 1) return { col: 40, row: 24 };
+  if (rows === 2) return { col: window.innerWidth < 1160 ? 26 : 32, row: 24 };
+  return { col: window.matchMedia("(max-height: 760px)").matches ? 12 : 15, row: window.matchMedia("(max-height: 760px)").matches ? 8 : 10 };
+}
+
+// Estimate the largest uniform scale for a given row split.
+function estimateWallScale(people, rowSizes, avail) {
+  const mini = window.matchMedia("(min-width: 961px) and (max-height: 760px)").matches;
+  const gaps = wallGaps(rowSizes.length, people.length);
+  const fixed = mini ? 24 : 38;
+  let maxS = 2.6;
+  let idx = 0;
+  const rows = rowSizes.map((c) => {
+    const part = people.slice(idx, idx + c);
+    idx += c;
+    return part.map((p) => {
+      const b = WALL_BASE[galleryStyleFor(p.nr).size] || WALL_BASE.std;
+      return { w: mini ? b.mini : b.w, r: b.r };
+    });
+  });
+  for (const row of rows) {
+    const sum = row.reduce((a, f) => a + f.w, 0);
+    if (sum) maxS = Math.min(maxS, (avail.w - gaps.col * (row.length - 1)) / sum);
+  }
+  const heightAt = (sc) => {
+    let total = gaps.row * (rows.length - 1) + 14;
+    for (const row of rows) {
+      let mh = 0;
+      for (const f of row) mh = Math.max(mh, (f.w * sc - fixed) * f.r + fixed + 30);
+      total += mh;
+    }
+    return total;
+  };
+  let lo = 0.3;
+  let hi = Math.max(lo, maxS);
+  if (heightAt(hi) <= avail.h) return hi;
+  for (let i = 0; i < 18; i++) {
+    const mid = (lo + hi) / 2;
+    if (heightAt(mid) <= avail.h) lo = mid;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function hostWallLayout(people) {
+  const n = people.length;
+  if (!n) return { rows: [], scale: 1 };
+  if (n >= 21) return { rows: n >= 22 ? [8, 7, n - 15] : [7, 7, n - 14], scale: 1 };
+  // Portrait uses a CSS grid; keep the landscape row plan stable in any case.
+  let avail = wallAvailable();
+  if (!window.matchMedia("(min-width: 961px)").matches) {
+    avail = { w: 1140, h: 650 };
+  }
+  let best = null;
+  const maxRows = Math.min(3, n);
+  for (let r = 1; r <= maxRows; r++) {
+    if (n >= 11 && r === 1) continue;
+    if (n >= 17 && r < 3) continue;
+    if (n <= 3 && r > 1) continue;
+    const rows = splitWallRows(n, r);
+    // Check later when actual viewport is portrait: still produce reasonable rows.
+    const sc = estimateWallScale(people, rows, avail);
+    // Slight preference for more rows only when sizes are very similar.
+    const score = sc * (r === 1 && n >= 5 ? 0.94 : 1);
+    if (!best || score > best.score + 0.001) best = { rows, scale: sc, score };
+  }
+  return { rows: best.rows, scale: Math.min(best.scale, n === 1 ? 2.35 : 2.4) };
+}
+
+function applyHostWallSizing(layout) {
+  const c = ui.wallCanvas;
+  c.classList.toggle("is-host-wall", !!layout);
+  if (!layout) {
+    c.style.removeProperty("--wall-scale");
+    c.style.removeProperty("--wall-col-gap");
+    c.style.removeProperty("--wall-row-gap");
+    c.dataset.density = "";
+    return;
+  }
+  const n = wallPeople().length;
+  c.style.setProperty("--wall-scale", layout.scale.toFixed(3));
+  const gaps = wallGaps(layout.rows.length, n);
+  c.style.setProperty("--wall-col-gap", `${gaps.col}px`);
+  c.style.setProperty("--wall-row-gap", `${gaps.row}px`);
+  c.dataset.density = n === 0 ? "empty" : n <= 3 ? "few" : n <= 6 ? "some" : "many";
+}
+
+// Correct the estimated size against the real layout (larger nameplates,
+// staggered offsets) so Hanna's landscape wall never scrolls or overlaps controls.
+function enforceHostWallFit() {
+  const c = ui.wallCanvas;
+  if (state.mode !== "host" || !c || !ui.wall) return;
+  if (!window.matchMedia("(min-width: 961px)").matches) return;
+  const items = [...c.querySelectorAll(".wall-item")];
+  if (!items.length || items.length >= 21) return;
+  const cs = getComputedStyle(c);
+  const wallH = ui.wall.clientHeight;
+  const wallW = ui.wall.clientWidth;
+  if (!wallH || !wallW) return;
+  const top = parseFloat(cs.paddingTop) || 0;
+  const bottom = wallH - (parseFloat(cs.paddingBottom) || 0);
+  const left = parseFloat(cs.paddingLeft) || 0;
+  const right = wallW - (parseFloat(cs.paddingRight) || 0);
+  const controls = [ui.greeting, ui.btnAddressbook, ui.btnMissed]
+    .filter((el) => el && !el.hidden && getComputedStyle(el).display !== "none")
+    .map((el) => el.getBoundingClientRect())
+    .filter((r) => r.width && r.height);
+  for (let i = 0; i < 12; i++) {
+    const cr = c.getBoundingClientRect();
+    let fits = true;
+    for (const el of items) {
+      const r = el.getBoundingClientRect();
+      const hit = controls.some((o) => r.left < o.right + 4 && r.right > o.left - 4 && r.top < o.bottom + 4 && r.bottom > o.top - 4);
+      if (hit || r.top - cr.top < top - 0.5 || r.bottom - cr.top > bottom + 0.5 ||
+          r.left - cr.left < left - 0.5 || r.right - cr.left > right + 0.5) {
+        fits = false;
+        break;
+      }
+    }
+    if (fits) break;
+    const sc = parseFloat(c.style.getPropertyValue("--wall-scale")) || 1;
+    c.style.setProperty("--wall-scale", (sc * 0.96).toFixed(3));
+  }
+}
+
+let hostWallLayoutKey = "";
+
+function clearHostWallAnimations() {
+  for (const el of ui.wallCanvas.querySelectorAll(".wall-item")) {
+    if (typeof el.getAnimations === "function") {
+      for (const a of el.getAnimations()) {
+        if (typeof CSSTransition !== "undefined" && a instanceof CSSTransition) continue;
+        try { a.cancel(); } catch { /* ignore */ }
+      }
+    }
+    el.classList.remove("wall-appear");
+  }
+}
+
+function renderGalleryWall(force = false, { animate = false } = {}) {
+  if (!ui.wallCanvas || !state.config) return;
+  const people = wallPeople();
+  const key = wallKey(people);
+  const host = state.mode === "host";
+
+  // Never rearrange Hanna's wall while she is zoomed in (or zooming back out).
+  if (hostWallHeld()) {
+    if (key !== wallRenderKey) hostWallPending = true;
+    if (force) paintAllWallPortraits();
+    syncWallSelection();
+    return;
+  }
+
+  const viewport = host && window.matchMedia("(min-width: 961px)").matches
+    ? `${ui.wall?.clientWidth || 0}x${ui.wall?.clientHeight || 0}`
+    : "";
+  if (!force && wallRenderKey === key && ui.wallCanvas.childElementCount) {
+    if (host && hostWallLayoutKey !== viewport) rebuildHostLayoutForViewport(people, viewport);
+    paintAllWallPortraits();
+    syncWallSelection();
+    return;
+  }
+
+  const reuse = host && wallRenderKey.startsWith("host:") && ui.wallCanvas.childElementCount > 0;
+  const oldItems = new Map();
+  const before = new Map();
+  if (reuse) {
+    clearHostWallAnimations();
+    for (const el of ui.wallCanvas.querySelectorAll(".wall-item")) {
+      oldItems.set(Number(el.dataset.nr), el);
+      if (animate) before.set(Number(el.dataset.nr), { x: el.offsetLeft + el.offsetWidth / 2, y: el.offsetTop + el.offsetHeight / 2, w: el.offsetWidth });
+    }
+  }
+
+  wallRenderKey = key;
+  wallRebuilds += 1;
+  hostWallPending = false;
+  const layout = host ? hostWallLayout(people) : null;
+  hostWallLayoutKey = viewport;
+  applyHostWallSizing(layout);
+
+  const frag = document.createDocumentFragment();
+  // 21 callable people -> 7 + 7 + 7; 22 tappable in setup -> 8 + 7 + 7.
+  const rowSizes = layout ? layout.rows : people.length >= 22 ? [8, 7, people.length - 15] : [7, 7, people.length - 14];
+  let idx = 0;
+  const added = [];
+  for (const count of rowSizes) {
+    if (count <= 0) continue;
+    const row = document.createElement("div");
+    row.className = count >= 8 ? "wall-row row-8" : "wall-row";
+    for (let i = 0; i < count && idx < people.length; i++, idx++) {
+      const p = people[idx];
+      let item = oldItems.get(Number(p.nr));
+      if (!item) {
+        item = buildFrameItem(p);
+        added.push(item);
+      }
+      row.appendChild(item);
+    }
+    frag.appendChild(row);
+  }
+  if (host && people.length === 0) {
+    const empty = document.createElement("div");
+    empty.id = "wall-empty";
+    empty.className = "wall-empty";
+    empty.setAttribute("role", "status");
+    empty.innerHTML =
+      `<span class="wall-empty-frame" aria-hidden="true">` +
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M24 39s-15-9.2-15-19.5A8.5 8.5 0 0 1 24 14a8.5 8.5 0 0 1 15 5.5C39 29.8 24 39 24 39Z"/></svg>` +
+      `</span>` +
+      `<h2>Bald hängen hier deine Lieben</h2>` +
+      `<p>Sobald sich jemand aus deiner Familie auf dem Handy eingerichtet hat, erscheint hier sein Foto.</p>`;
+    frag.appendChild(empty);
+  }
+  ui.wallCanvas.replaceChildren(frag);
+  if (host) enforceHostWallFit();
+  syncWallSelection();
+  syncWallRegistered();
+  paintAllWallPortraits();
+
+  if (animate && reuse && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    // FLIP: existing frames glide to their new place; new frames fade in.
+    // Transform and opacity only (iPad Pro 2018).
+    const moves = [];
+    for (const el of ui.wallCanvas.querySelectorAll(".wall-item")) {
+      const old = before.get(Number(el.dataset.nr));
+      if (!old || typeof el.animate !== "function") continue;
+      const dx = old.x - (el.offsetLeft + el.offsetWidth / 2);
+      const dy = old.y - (el.offsetTop + el.offsetHeight / 2);
+      const sc = el.offsetWidth ? old.w / el.offsetWidth : 1;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1 || Math.abs(sc - 1) > 0.01) moves.push({ el, dx, dy, sc });
+    }
+    for (const { el, dx, dy, sc } of moves) {
+      const base = getComputedStyle(el).getPropertyValue("--dy").trim() || "0px";
+      el.animate(
+        [
+          { transform: `translate(${dx.toFixed(1)}px, calc(${base} + ${dy.toFixed(1)}px)) scale(${sc.toFixed(3)})` },
+          { transform: `translate(0px, ${base}) scale(1)` },
+        ],
+        { duration: 380, easing: "cubic-bezier(0.22, 0.88, 0.28, 1)" }
+      );
+    }
+    for (const el of added) {
+      el.classList.add("wall-appear");
+      el.addEventListener("animationend", () => el.classList.remove("wall-appear"), { once: true });
+    }
+  }
+  requestAnimationFrame(() => paintAllWallPortraits());
+}
+
+// Orientation/size change: choose rows and frame size again, reusing frames.
+function rebuildHostLayoutForViewport(people, viewport) {
+  hostWallLayoutKey = viewport;
+  const layout = hostWallLayout(people);
+  const current = [...ui.wallCanvas.querySelectorAll(".wall-row")].map((r) => r.childElementCount);
+  applyHostWallSizing(layout);
+  if (current.join(",") === layout.rows.join(",")) {
+    enforceHostWallFit();
+    return;
+  }
+  const items = [...ui.wallCanvas.querySelectorAll(".wall-item")];
+  const frag = document.createDocumentFragment();
+  let idx = 0;
+  for (const count of layout.rows) {
+    const row = document.createElement("div");
+    row.className = count >= 8 ? "wall-row row-8" : "wall-row";
+    for (let i = 0; i < count && idx < items.length; i++) row.appendChild(items[idx++]);
+    frag.appendChild(row);
+  }
+  if (items.length) ui.wallCanvas.replaceChildren(frag);
+  enforceHostWallFit();
+}
+
+// Smoothly zoom the real gallery wall onto the tapped framed portrait so it
+// lands large and dead-center above the zoom-card controls (including corner/edge
+// frames and scrolled portrait viewports).
+function zoomWallTo(person, { instant = false } = {}) {
+  if (!ui.wallCanvas || !ui.stage || !person) return;
+  if (state.mode === "host" && ui.wallCanvas.childElementCount) {
+    // Measure the resting frame, not a frame in the middle of a move animation.
+    clearHostWallAnimations();
+  }
+  const item = ui.wallCanvas.querySelector(`.wall-item[data-nr="${person.nr}"]`);
+  const frameEl = item?.querySelector(".frame-outer");
+  if (!item || !frameEl) return;
+
+  for (const el of ui.wallCanvas.querySelectorAll(".wall-item.is-focused")) {
+    if (el !== item) el.classList.remove("is-focused");
+  }
+  item.classList.add("is-focused");
+
+  // Capture current live visual transform so even rapid taps mid-unzoom
+  // measure cleanly at identity and animate smoothly from the live position.
+  const curTransform = getComputedStyle(ui.wallCanvas).transform;
+  ui.wallCanvas.style.transition = "none";
+  ui.wallCanvas.style.transform = "translate3d(0, 0, 0) scale(1)";
+  void ui.wallCanvas.offsetWidth;
+
+  const sr = ui.stage.getBoundingClientRect();
+  const cr = ui.wallCanvas.getBoundingClientRect();
+  const fr = frameEl.getBoundingClientRect();
+  const fw = fr.width || 130;
+  const fh = fr.height || 156;
+  const fx = (fr.left + fw / 2) - cr.left;
+  const fy = (fr.top + fh / 2) - cr.top;
+
+  const isTablet = document.documentElement.classList.contains("is-tablet");
+  const topPad = isTablet ? 44 : 24;
+  const narrow = sr.width < 600;
+  const bottomReserve = narrow
+    ? Math.min(285, Math.max(248, sr.height * 0.31))
+    : Math.min(210, Math.max(176, sr.height * 0.24));
+  const availH = Math.max(180, sr.height - topPad - bottomReserve);
+  const targetH = Math.min(availH * 0.86, sr.height * 0.56);
+  const targetW = sr.width * (narrow ? 0.76 : 0.62);
+  const s = state.mode === "host" && Math.min(targetW / fw, targetH / fh) < 1.25
+    ? Math.max(1, Math.min(1.25, targetW / fw, targetH / fh))
+    : Math.max(1.25, Math.min(4.2, targetW / fw, targetH / fh));
+
+  const targetCx = sr.width / 2;
+  const targetCy = topPad + availH / 2;
+  const tx = targetCx - (cr.left - sr.left) - fx * s;
+  const ty = targetCy - (cr.top - sr.top) - fy * s;
+
+  if (!instant) {
+    if (curTransform && curTransform !== "none") {
+      ui.wallCanvas.style.transform = curTransform;
+      void ui.wallCanvas.offsetWidth;
+    }
+    ui.wallCanvas.style.transition = "";
+    void ui.wallCanvas.offsetWidth;
+  }
+  ui.wallCanvas.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${s.toFixed(4)})`;
+  if (instant) {
+    void ui.wallCanvas.offsetWidth;
+    ui.wallCanvas.style.transition = "";
+  }
+  state.wallZoom = { nr: Number(person.nr), scale: s, tx, ty };
 }
 
 function applyStageLayout() {
-  const cfg = state.config;
-  if (!cfg?.photo) return;
-  const rect = ui.stage.getBoundingClientRect();
-  const layout = photoLayout(rect.width, rect.height, cfg.photo.width, cfg.photo.height);
-  state.layout = layout;
-  ui.stack.style.width = `${layout.dw}px`;
-  ui.stack.style.height = `${layout.dh}px`;
-  ui.stack.style.left = `${layout.ox}px`;
-  ui.stack.style.top = `${layout.oy}px`;
-  const canPinch = pinchAllowed();
-  ui.stage.classList.toggle("is-pannable", canPinch && !state.zoomed);
-  if (!canPinch) {
-    state.nav = { s: 1, x: 0, y: 0 };
-    state.navUser = false;
-  } else if (!state.navUser) {
-    // Wide group photo on a tall phone: start height-covering and centered
-    // so heads are tappable; pinch out to see everyone.
-    const s = Math.min(4, Math.max(1, rect.height / layout.dh));
-    state.nav.s = s;
-    state.nav.x = (rect.width - layout.dw * s) / 2 - layout.ox;
-    state.nav.y = (rect.height - layout.dh * s) / 2 - layout.oy;
-  }
-  clampNav();
-  if (state.zoomed) applyZoom(state.zoomed, false);
-  else {
-    ui.stack.style.transition = "none";
-    applyNavTransform();
-    requestAnimationFrame(() => {
-      if (!state.zoomed) ui.stack.style.transition = "";
-    });
-  }
-  layoutHits();
+  if (!state.config || !ui.stage) return;
+  const w = ui.stage.clientWidth;
+  const h = ui.stage.clientHeight;
+  if (!w || !h) return;
+  state.layout = { wall: true, w, h, scale: 1, dw: w, dh: h, ox: 0, oy: 0 };
+  renderGalleryWall();
+  if (state.zoomed) zoomWallTo(state.zoomed, { instant: true });
+  updateCornerButtons();
 }
 
-function applyNavTransform() {
-  if (state.zoomed) return;
-  const s = state.nav.s || 1;
-  const tx = state.nav.x || 0;
-  const ty = state.nav.y || 0;
-  state.view = { tx, ty, s };
-  ui.stack.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`;
-  updateChromeContrast();
-}
-
-function currentView() {
-  return state.view || { tx: state.nav.x || 0, ty: state.nav.y || 0, s: state.nav.s || 1 };
-}
-
-function clientToStack(clientX, clientY) {
-  const layout = state.layout;
-  if (!layout) return null;
-  const rect = ui.stage.getBoundingClientRect();
-  const v = currentView();
-  return {
-    x: (clientX - rect.left - layout.ox - v.tx) / v.s,
-    y: (clientY - rect.top - layout.oy - v.ty) / v.s,
-  };
-}
-
-function stackToClient(x, y) {
-  const layout = state.layout;
-  if (!layout) return null;
-  const rect = ui.stage.getBoundingClientRect();
-  const v = currentView();
-  return {
-    x: rect.left + layout.ox + v.tx + x * v.s,
-    y: rect.top + layout.oy + v.ty + y * v.s,
-  };
-}
-
-function faceStackPoint(person) {
-  const layout = state.layout;
-  const photo = state.config?.photo;
-  if (!layout || !photo || !person) return null;
-  const f = origToPhoto(person, photo);
-  return { x: f.x * layout.scale, y: f.y * layout.scale, r: f.r * layout.scale };
-}
-
-function pickPersonAt(clientX, clientY) {
-  const layout = state.layout;
-  const photo = state.config?.photo;
-  if (!layout || !photo) return null;
-  const pt = clientToStack(clientX, clientY);
-  if (!pt) return null;
-  const s = currentView().s || 1;
-  let best = null;
-  let bestD = Infinity;
-  for (const p of (state.config.people || []).filter(isTappable)) {
-    const f = faceStackPoint(p);
-    if (!f) continue;
-    const d = Math.hypot(pt.x - f.x, pt.y - f.y);
-    const radius = Math.max(f.r * 1.35, 22 / s);
-    if (d <= radius && d < bestD) {
-      bestD = d;
-      best = p;
-    }
-  }
-  return best;
+function layoutHits() {
+  syncWallSelection();
 }
 
 function photoCoverage() {
-  const layout = state.layout;
-  if (!layout) return null;
-  const v = currentView();
-  const w = ui.stage.clientWidth;
-  const h = ui.stage.clientHeight;
-  const dw = layout.dw * v.s;
-  const dh = layout.dh * v.s;
-  const left = layout.ox + v.tx;
-  const top = layout.oy + v.ty;
-  const coverX = left <= 1.5 && left + dw >= w - 1.5;
-  const coverY = top <= 1.5 && top + dh >= h - 1.5;
-  return {
-    w,
-    h,
-    dw,
-    dh,
-    left,
-    top,
-    contain: !!layout.contain,
-    coverX,
-    coverY,
-    covers: coverX && coverY,
-    fits: layout.contain ? dh <= h + 2 && (coverY || dw <= w + 2) : coverX && coverY,
-  };
+  const w = ui.stage?.clientWidth || 0;
+  const h = ui.stage?.clientHeight || 0;
+  return { w, h, dw: w, dh: h, left: 0, top: 0, contain: false, coverX: true, coverY: true, covers: true, fits: true };
+}
+
+function photoExtendInfo() {
+  return { mode: "wall", side: 0, stats: null, tiles: [] };
 }
 
 function updateChromeContrast() {
   const app = document.getElementById("app");
-  const layout = state.layout;
-  const letterboxed =
-    !!layout?.contain &&
-    !state.zoomed &&
-    layout.dh * (state.nav.s || 1) < (ui.stage.clientHeight - 8);
-  app.classList.toggle("is-letterboxed", letterboxed);
-  requestEdgeColors();
+  if (app) app.classList.remove("is-letterboxed");
 }
 
-function clampNav() {
-  const layout = state.layout;
-  if (!layout) return;
-  const viewW = ui.stage.clientWidth;
-  const viewH = ui.stage.clientHeight;
-  state.nav.s = Math.min(4, Math.max(1, state.nav.s || 1));
-  const s = state.nav.s;
-  const minX = viewW - layout.ox - layout.dw * s;
-  const maxX = -layout.ox;
-  const minY = viewH - layout.oy - layout.dh * s;
-  const maxY = -layout.oy;
-  if (layout.dw * s <= viewW + 0.5) state.nav.x = (viewW - layout.dw * s) / 2 - layout.ox;
-  else state.nav.x = Math.min(maxX, Math.max(minX, state.nav.x));
-  if (layout.dh * s <= viewH + 0.5) state.nav.y = (viewH - layout.dh * s) / 2 - layout.oy;
-  else state.nav.y = Math.min(maxY, Math.max(minY, state.nav.y));
-}
-
-function zoomAtPoint(clientX, clientY, factor) {
-  const layout = state.layout;
-  if (!layout) return;
-  const rect = ui.stage.getBoundingClientRect();
-  const px = clientX - rect.left;
-  const py = clientY - rect.top;
-  const s0 = state.nav.s || 1;
-  const lx = (px - layout.ox - state.nav.x) / s0;
-  const ly = (py - layout.oy - state.nav.y) / s0;
-  state.nav.s = s0 * factor;
-  state.navUser = true;
-  clampNav();
-  state.nav.x = px - layout.ox - lx * state.nav.s;
-  state.nav.y = py - layout.oy - ly * state.nav.s;
-  clampNav();
-  applyNavTransform();
-}
-
-function layoutHits() {
-  ui.hits.innerHTML = "";
-  const layout = state.layout;
-  const photo = state.config?.photo;
-  if (!layout || !photo) return;
-  // No hit targets, halos, or zoom for untappable people (nr 7 and 12).
-  const targets = (state.config.people || []).filter(isTappable);
-  for (const p of targets) {
-    const f = origToPhoto(p, photo);
-    const visR = f.r * layout.scale;
-    const r = visR;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "hit";
-    btn.dataset.nr = String(p.nr);
-    btn.setAttribute("aria-label", p.name);
-    const haloR = visR * 1.6;
-    const halo = document.createElement("i");
-    halo.className = "halo";
-    halo.style.left = `${f.x * layout.scale - haloR}px`;
-    halo.style.top = `${f.y * layout.scale - haloR}px`;
-    halo.style.width = `${haloR * 2}px`;
-    halo.style.height = `${haloR * 2}px`;
-    ui.hits.appendChild(halo);
-
-    btn.style.left = `${f.x * layout.scale - r}px`;
-    btn.style.top = `${f.y * layout.scale - r}px`;
-    const isSel = state.zoomed && Number(state.zoomed.nr) === Number(p.nr);
-    btn.style.pointerEvents = state.zoomed && !isSel ? "none" : "auto";
-    if (state.zoomed && !isSel) btn.style.pointerEvents = "none";
-    btn.style.width = `${r * 2}px`;
-    btn.style.height = `${r * 2}px`;
-    btn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      if (state.gestureMoved) return;
-      if (state.select) {
-        toggleSelect(p);
-        return;
-      }
-      if (state.zoomed && Number(state.zoomed.nr) !== Number(p.nr)) {
-        unzoom();
-        return;
-      }
-      onPersonTap(p);
-    });
-    ui.hits.appendChild(btn);
-  }
-  // V1.09: chosen people in select mode: green ring + check on the face.
-  for (const nr of state.select?.nrs || []) {
-    const p = personByNr(nr);
-    if (!p) continue;
-    const f = origToPhoto(p, photo);
-    const rr = f.r * layout.scale * 1.3;
-    const ring = document.createElement("div");
-    ring.className = "sel-ring";
-    ring.dataset.nr = String(p.nr);
-    ring.style.left = `${f.x * layout.scale - rr}px`;
-    ring.style.top = `${f.y * layout.scale - rr}px`;
-    ring.style.width = `${rr * 2}px`;
-    ring.style.height = `${rr * 2}px`;
-    ring.innerHTML =
-      '<span class="sel-check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>';
-    ui.hits.appendChild(ring);
-  }
-}
-
-async function applyMask(person) {
-  const photo = state.config.photo;
-  if (!person?.mask?.file) {
-    ui.sharp.style.webkitMaskImage = "";
-    ui.sharp.style.maskImage = "";
-    ui.sharp.classList.remove("is-masked");
-    return;
-  }
-  let url = state.maskUrls.get(person.nr);
-  if (!url) {
-    url = await mediaUrl(state.code, person.mask.file);
-    state.maskUrls.set(person.nr, url);
-  }
-  const { scale } = state.layout;
-  const size = `${person.mask.w * scale}px ${person.mask.h * scale}px`;
-  const pos = `${person.mask.x * scale}px ${person.mask.y * scale}px`;
-  ui.sharp.style.webkitMaskImage = `url("${url}")`;
-  ui.sharp.style.maskImage = `url("${url}")`;
-  ui.sharp.style.webkitMaskSize = size;
-  ui.sharp.style.maskSize = size;
-  ui.sharp.style.webkitMaskPosition = pos;
-  ui.sharp.style.maskPosition = pos;
-  ui.sharp.style.webkitMaskRepeat = "no-repeat";
-  ui.sharp.style.maskRepeat = "no-repeat";
-  ui.sharp.classList.add("is-masked");
-}
-
-function clearMask() {
-  ui.sharp.style.webkitMaskImage = "";
-  ui.sharp.style.maskImage = "";
-  ui.sharp.classList.remove("is-masked");
-}
-
-// V1.06 / V1.11: continuation around the photo (visible only while zoomed), so
-// a zoomed edge face can sit in the exact centre. V1.06 mirrored the blurred
-// photo on all sides, which put mirrored family members and seams next to the
-// people at the left/right edges. V1.11: left and right are a *designed garden
-// continuation*, 1.5 photo widths each, synthesised at runtime from the
-// people-free outermost bands of the photo (hedge/trees, lawn, sand path,
-// lawn): band colours continue outward with shuffled foliage texture, soft
-// light variation and a light blur. Top/bottom (only grass/trees ever show
-// there) stay mirrored. Nothing is stored or uploaded: built in memory from
-// the already loaded, code-protected photo.
-const EXT_SIDE = 1.5; // width of each side extension, in photo widths
-// Outer bands of the photo that contain no people (fractions of the width).
-const EXT_SAMPLE = { left: [0, 0.035], right: [0.945, 1] };
-const EXTEND_TILES = [
-  [-1, -1], [0, -1], [1, -1],
-  [-1, 0], [1, 0],
-  [-1, 1], [0, 1], [1, 1],
-];
-const extendState = { mode: "mirror", left: null, right: null, stats: null };
-
-function placeExtendTile(img, cx, cy, scenery) {
-  // 1px overlap towards the photo hides any hairline seam.
-  const wide = scenery && cx !== 0;
-  const w = wide ? EXT_SIDE * 100 : 100;
-  img.style.width = `${w}%`;
-  img.style.left = cx < 0 ? `calc(-${w}% + 1px)` : cx > 0 ? "calc(100% - 1px)" : "0";
-  img.style.top = `calc(${cy * 100}% - ${cy}px)`;
-  // Scenery sides are already oriented; only corners flip vertically.
-  img.style.transform = wide ? `scale(1, ${cy ? -1 : 1})` : `scale(${cx ? -1 : 1}, ${cy ? -1 : 1})`;
-}
-
-function paintPhotoExtend(src) {
-  const box = document.getElementById("photo-extend");
-  if (!box || !src) return;
-  if (!box.childElementCount) {
-    for (const [cx, cy] of EXTEND_TILES) {
-      const img = document.createElement("img");
-      img.alt = "";
-      img.draggable = false;
-      img.dataset.cx = String(cx);
-      img.dataset.cy = String(cy);
-      box.appendChild(img);
-    }
-  }
-  const scenery = extendState.mode === "scenery";
-  for (const img of box.children) {
-    const cx = Number(img.dataset.cx);
-    const cy = Number(img.dataset.cy);
-    placeExtendTile(img, cx, cy, scenery);
-    img.src = scenery && cx < 0 ? extendState.left : scenery && cx > 0 ? extendState.right : src;
-  }
-}
-
-function sceneryRand(seed) {
-  let t = seed >>> 0;
-  return () => {
-    t = (t + 0x6d2b79f5) >>> 0;
-    let r = Math.imul(t ^ (t >>> 15), 1 | t);
-    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
-    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-// Smooth value noise in [-1, 1] on a coarse grid (soft light / shade patches).
-function sceneryNoise(w, h, cell, rand) {
-  const gw = Math.ceil(w / cell) + 2;
-  const gh = Math.ceil(h / cell) + 2;
-  const g = new Float32Array(gw * gh).map(() => rand() * 2 - 1);
-  const out = new Float32Array(w * h);
-  const sm = (t) => t * t * (3 - 2 * t);
-  for (let y = 0; y < h; y++) {
-    const gy = y / cell;
-    const y0 = Math.floor(gy);
-    const fy = sm(gy - y0);
-    for (let x = 0; x < w; x++) {
-      const gx = x / cell;
-      const x0 = Math.floor(gx);
-      const fx = sm(gx - x0);
-      const a = g[y0 * gw + x0], b = g[y0 * gw + x0 + 1];
-      const c = g[(y0 + 1) * gw + x0], d = g[(y0 + 1) * gw + x0 + 1];
-      out[y * w + x] = (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
-    }
-  }
-  return out;
-}
-
-function boxBlurRGB(buf, w, h, r) {
-  const tmp = new Float32Array(buf.length);
-  const pass = (src, dst, horiz) => {
-    const n = horiz ? w : h;
-    const m = horiz ? h : w;
-    for (let j = 0; j < m; j++) {
-      for (let ch = 0; ch < 3; ch++) {
-        let acc = 0;
-        const idx = (i) => {
-          const k = Math.max(0, Math.min(n - 1, i));
-          return ((horiz ? j * w + k : k * w + j) * 3) + ch;
-        };
-        for (let i = -r; i <= r; i++) acc += src[idx(i)];
-        for (let i = 0; i < n; i++) {
-          dst[idx(i)] = acc / (2 * r + 1);
-          acc += src[idx(i + r + 1)] - src[idx(i - r)];
-        }
-      }
-    }
-  };
-  pass(buf, tmp, true);
-  pass(tmp, buf, false);
-}
-
-// Build one side (outward distance e = 0 at the photo edge).
-function buildScenerySide(img, side) {
-  const H = 360;
-  const W = Math.round((H * img.naturalWidth) / img.naturalHeight);
-  const E = Math.round(W * EXT_SIDE);
-  const c = document.createElement("canvas");
-  c.width = W;
-  c.height = H;
-  const ctx = c.getContext("2d", { willReadFrequently: true });
-  ctx.drawImage(img, 0, 0, W, H);
-  const [fa, fb] = EXT_SAMPLE[side];
-  const x0 = Math.floor(fa * W);
-  const x1 = Math.max(x0 + 6, Math.ceil(fb * W));
-  const sw = x1 - x0;
-  const strip = ctx.getImageData(x0, 0, sw, H).data;
-  // d = 0 is the column at the photo edge, growing inward (mirror order).
-  const at = (d, y, ch) => {
-    const dd = Math.max(0, Math.min(sw - 1, d));
-    const yy = Math.max(0, Math.min(H - 1, y));
-    const col = side === "left" ? dd : sw - 1 - dd;
-    return strip[(yy * sw + col) * 4 + ch];
-  };
-  // Row means (vertically smoothed): the "bands" of the garden.
-  const mean = new Float32Array(H * 3);
-  for (let y = 0; y < H; y++) {
-    for (let ch = 0; ch < 3; ch++) {
-      let acc = 0, n = 0;
-      for (let yy = y - 4; yy <= y + 4; yy++) for (let d = 0; d < sw; d++) { acc += at(d, yy, ch); n++; }
-      mean[y * 3 + ch] = acc / n;
-    }
-  }
-  // Safety net: drop any column whose middle (where people stand) is tinted
-  // away from the band's typical garden colour (a blurred arm, a dress).
-  const tint = [];
-  for (let d = 0; d < sw; d++) {
-    let acc = 0, n = 0;
-    for (let y = Math.round(H * 0.25); y < Math.round(H * 0.72); y++) { acc += at(d, y, 0) - at(d, y, 1); n++; }
-    tint.push(acc / n);
-  }
-  const sorted = [...tint].sort((a, b) => a - b);
-  const med = sorted[Math.floor(sorted.length / 2)];
-  let good = tint.map((t, d) => (Math.abs(t - med) <= 4 ? d : -1)).filter((d) => d >= 0);
-  if (good.length < 4) good = tint.map((_, d) => d);
-  const rand = sceneryRand(side === "left" ? 0x51a7e : 0x7e11a);
-  const light = sceneryNoise(E, H, 34, rand);
-  const fine = sceneryNoise(E, H, 9, rand);
-  const buf = new Float32Array(E * H * 3);
-  // Column plan: copy short runs of strip columns (random start, direction and
-  // a little vertical jitter) so foliage texture continues without repeating.
-  const plan = [];
-  for (let e = 0; e < E; ) {
-    const len = 6 + Math.floor(rand() * 14);
-    const dir = rand() < 0.5 ? 1 : -1;
-    const gn = good.length;
-    const start = Math.floor(rand() * gn);
-    const jit = Math.round((rand() - 0.5) * 6);
-    for (let k = 0; k < len && e < E; k++, e++) {
-      let i = start + dir * k;
-      i = ((i % (2 * gn)) + 2 * gn) % (2 * gn);
-      if (i >= gn) i = 2 * gn - 1 - i;
-      plan.push([good[i], jit]);
-    }
-  }
-  for (let y = 0; y < H; y++) {
-    for (let e = 0; e < E; e++) {
-      const [d, jit] = plan[e];
-      // Mirror right at the seam (continuous with the photo), texture beyond.
-      const m = Math.max(0, Math.min(1, (e - sw * 0.6) / (sw * 0.8)));
-      // Far away: a bit calmer (more band colour, less texture).
-      const calm = Math.min(0.45, (e / E) * 0.6);
-      const shade = 1 + 0.07 * light[y * E + e] * m + 0.035 * fine[y * E + e] * m;
-      for (let ch = 0; ch < 3; ch++) {
-        const mirror = at(good[Math.min(e, good.length - 1)], y, ch);
-        const tex = at(d, y + jit, ch);
-        let v = mirror * (1 - m) + tex * m;
-        v = v * (1 - calm * m) + mean[y * 3 + ch] * calm * m;
-        buf[(y * E + e) * 3 + ch] = v * shade;
-      }
-    }
-  }
-  boxBlurRGB(buf, E, H, 2);
-  const out = document.createElement("canvas");
-  out.width = E;
-  out.height = H;
-  const octx = out.getContext("2d");
-  const im = octx.createImageData(E, H);
-  let sum = 0, sum2 = 0, gsum = 0;
-  for (let y = 0; y < H; y++) {
-    for (let e = 0; e < E; e++) {
-      const x = side === "left" ? E - 1 - e : e;
-      const o = (y * E + x) * 4;
-      const i = (y * E + e) * 3;
-      const r = Math.max(0, Math.min(255, buf[i]));
-      const g = Math.max(0, Math.min(255, buf[i + 1]));
-      const b = Math.max(0, Math.min(255, buf[i + 2]));
-      im.data[o] = r; im.data[o + 1] = g; im.data[o + 2] = b; im.data[o + 3] = 255;
-      const l = (r + g + b) / 3;
-      sum += l; sum2 += l * l; gsum += g - (r + b) / 2;
-    }
-  }
-  octx.putImageData(im, 0, 0);
-  const n = E * H;
-  const meanL = sum / n;
-  return {
-    canvas: out,
-    stats: { w: E, h: H, meanL, sdL: Math.sqrt(Math.max(0, sum2 / n - meanL * meanL)), green: gsum / n },
-  };
-}
-
-async function buildPhotoScenery(img, blurUrl) {
-  try {
-    if (!img?.naturalWidth) return false;
-    const urls = {};
-    const stats = {};
-    for (const side of ["left", "right"]) {
-      const { canvas, stats: st } = buildScenerySide(img, side);
-      const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.86));
-      if (!blob) return false;
-      if (extendState[side]) URL.revokeObjectURL(extendState[side]);
-      urls[side] = URL.createObjectURL(blob);
-      stats[side] = st;
-    }
-    extendState.left = urls.left;
-    extendState.right = urls.right;
-    extendState.stats = stats;
-    extendState.mode = "scenery";
-    paintPhotoExtend(blurUrl);
-    const box = document.getElementById("photo-extend");
-    await Promise.all([...(box?.children || [])].map((i) => i.decode().catch(() => {})));
-    return true;
-  } catch (err) {
-    console.warn("[hannafon] scenery", err);
-    return false;
-  }
-}
-
-function photoExtendInfo() {
-  const box = document.getElementById("photo-extend");
-  const tiles = [...(box?.children || [])].map((i) => ({
-    cx: Number(i.dataset.cx),
-    cy: Number(i.dataset.cy),
-    scenery: !!extendState.left && (i.src === extendState.left || i.src === extendState.right),
-    ready: i.complete && i.naturalWidth > 0,
-    widthPct: parseFloat(i.style.width) || 100,
-  }));
-  return { mode: extendState.mode, side: EXT_SIDE, stats: extendState.stats, tiles };
-}
-
-async function applyZoom(person, animate = true) {
-  const layout = state.layout;
-  const photo = state.config.photo;
-  if (!layout || !photo) return;
-  const viewW = ui.stage.clientWidth;
-  const viewH = ui.stage.clientHeight;
-  const f = origToPhoto(person, photo);
-  const faceX = f.x * layout.scale;
-  const faceY = f.y * layout.scale;
-  let bw, bh;
-  if (person.mask) {
-    bw = person.mask.w * layout.scale;
-    bh = person.mask.h * layout.scale;
-  } else {
-    bw = f.r * 5 * layout.scale;
-    bh = f.r * 9 * layout.scale;
-  }
-  const targetH = viewH * 0.62;
-  const targetW = viewW * 0.88;
-  const zFit = Math.min(targetW / bw, targetH / bh) * 0.92;
-  // Never zoom out below "photo covers the viewport". Then at most half a
-  // photo width beyond the edge can ever show; the 1.5-width scenery on each
-  // side (see paintPhotoExtend) leaves plenty of designed garden around it.
-  const zMin = Math.max(viewW / layout.dw, viewH / layout.dh) * 1.002;
-  const z = Math.max(zFit, zMin);
-  const lx = faceX;
-  const ly = faceY;
-  // V1.06: the chosen face always lands at the horizontal centre (and the
-  // usual height above name + Anrufen), no clamping at the photo bounds:
-  // beyond the real edge the designed garden continuation shows (V1.11).
-  const destX = viewW / 2;
-  const destY = viewH * 0.28;
-  const tx = destX - layout.ox - lx * z;
-  const ty = destY - layout.oy - ly * z;
-  ui.stack.style.transition = animate ? "" : "none";
-  state.view = { tx, ty, s: z };
-  ui.stack.style.transform = `translate(${tx}px, ${ty}px) scale(${z})`;
-  ui.stage.classList.remove("is-pannable");
-  document.getElementById("app").classList.remove("is-letterboxed");
-  if (!animate) requestAnimationFrame(() => { ui.stack.style.transition = ""; });
-  await applyMask(person);
+async function applyZoom(person) {
+  zoomWallTo(person);
   setZoomedClass(true);
-  layoutHits();
   ui.greeting.classList.add("is-hidden");
   ui.setupTitle.classList.add("is-hidden");
   updateCornerButtons();
-  requestEdgeColors();
 }
 
 function unzoom() {
+  const wasZoomed = !!state.zoomed;
   state.zoomed = null;
+  state.wallZoom = null;
   setZoomedClass(false);
-  ui.stack.style.transition = "";
-  applyNavTransform();
-  ui.stage.classList.toggle("is-pannable", pinchAllowed());
+  if (ui.wallCanvas) {
+    ui.wallCanvas.style.transform = "translate3d(0, 0, 0) scale(1)";
+    for (const el of ui.wallCanvas.querySelectorAll(".wall-item.is-focused")) {
+      el.classList.remove("is-focused");
+    }
+  }
   ui.greeting.classList.remove("is-hidden");
   ui.setupTitle.classList.remove("is-hidden");
-  clearMask();
   show(ui.btnConfirm, false);
   show(ui.btnCall, false);
   show(ui.btnAddMore, false);
   document.getElementById("app").classList.remove("has-add-more");
   show(ui.zoomSoon, false);
   show(ui.zoomCard, false);
-  layoutHits();
+  syncWallSelection();
   updateCornerButtons();
+  if (wasZoomed && state.mode === "host" && (hostWallPending || (state.config && wallRenderKey.startsWith("host:") && wallKey() !== wallRenderKey))) {
+    hostWallPending = true;
+    clearTimeout(hostWallTimer);
+    // Apply after the zoom-out animation so the camera doesn't jump.
+    hostWallTimer = setTimeout(flushHostWallUpdate, 480);
+  }
 }
 
 async function onPersonTap(person) {
   if (!isTappable(person)) return;
+  if (state.mode !== "setup" && !isPersonRegistered(person.nr)) return;
   if (state.zoomed && state.zoomed.nr === person.nr) return;
+  if (hostWallTimer && state.mode === "host") {
+    // A second tap shortly after zooming out: re-check the frame still exists.
+    clearTimeout(hostWallTimer);
+    hostWallTimer = 0;
+  }
   state.zoomed = person;
   ui.zoomName.textContent = person.name;
   const setup = state.mode === "setup";
@@ -1073,7 +1277,7 @@ async function onPersonTap(person) {
   const isSelf = state.identity && Number(state.identity.nr) === Number(person.nr);
   const canCall = !setup && state.mode === "host" && person.callable && !isHostPerson(person, state.config);
   show(ui.btnCall, canCall);
-  // V1.09: "Noch jemanden dazu" next to Anrufen (group call from the photo).
+  // V1.09: "Noch jemanden dazu" next to Anrufen (group call from the wall).
   show(ui.btnAddMore, canCall);
   document.getElementById("app").classList.toggle("has-add-more", canCall);
   show(ui.zoomSoon, !setup && state.mode === "host" && !canCall && !isSelf);
@@ -1082,29 +1286,10 @@ async function onPersonTap(person) {
 }
 
 function onStageBackground(ev) {
-  if (state.gestureMoved) return;
-  if (ev.target.closest(".zoom-card, .pill, .sheet")) return;
-  if (state.select) {
-    const picked = Number.isFinite(ev.clientX) && ev.clientX + ev.clientY > 0
-      ? pickPersonAt(ev.clientX, ev.clientY)
-      : null;
-    if (picked) toggleSelect(picked);
-    return;
-  }
+  if (ev.target.closest(".zoom-card, .pill, .sheet, .wall-item.is-focused")) return;
   if (state.zoomed) {
-    const hit = ev.target.closest(".hit");
-    if (hit && Number(hit.dataset.nr) === Number(state.zoomed.nr)) return;
-    const picked = Number.isFinite(ev.clientX) ? pickPersonAt(ev.clientX, ev.clientY) : null;
-    if (picked && Number(picked.nr) === Number(state.zoomed.nr)) return;
     unzoom();
-    return;
   }
-  // Prefer exact face-center distance; this also handles clicks that land
-  // on the hit-layer rather than the (tight) face button.
-  const person = Number.isFinite(ev.clientX) && ev.clientX + ev.clientY > 0
-    ? pickPersonAt(ev.clientX, ev.clientY)
-    : null;
-  if (person) onPersonTap(person);
 }
 
 function setGreeting() {
@@ -1217,9 +1402,13 @@ function goHome() {
   unzoom();
   if (!state.identity) {
     state.mode = "setup";
-    setGreeting();
-    showScreen("photo");
-    applyStageLayout();
+    renderSetupList();
+    showScreen("setupList");
+    return;
+  }
+  // V2.0: guests must choose a photo right after first setup (mandatory).
+  if (!isHostPerson(state.identity, state.config) && photoRequiredFor(state.identity.nr)) {
+    openSelfPhoto({ required: true });
     return;
   }
   if (isHostPerson(state.identity, state.config)) {
@@ -1234,28 +1423,87 @@ function goHome() {
   }
 }
 
+function configFingerprint(cfg) {
+  if (!cfg) return "";
+  return JSON.stringify({
+    photo: cfg.photo,
+    people: (cfg.people || []).map((p) => ({
+      nr: p.nr, name: p.name, hasPhoto: p.hasPhoto,
+      photoUrl: p.photoUrl || null, photoVersion: p.photoVersion || null,
+      cx: p.cx, cy: p.cy, r: p.r, callable: p.callable, tappable: p.tappable,
+    })),
+  });
+}
+
+async function loadPersonPhotos() {
+  const people = state.config?.people || [];
+  await Promise.all(people.map(async (p) => {
+    const nr = Number(p?.nr);
+    // A photo chosen on this device but not uploaded yet stays visible locally.
+    if (String(state.loadedPersonPhotoKeys.get(nr) || "").startsWith("local:") && state.personPhotoUrls.has(nr)) return;
+    if (!p?.photoUrl) {
+      state.personPhotoUrls.delete(nr);
+      state.loadedPersonPhotoKeys.delete(nr);
+      return;
+    }
+    const rel = String(p.photoUrl).replace(/^\/?api\/media\//, "").replace(/^\/+/, "");
+    const pathKey = p.photoVersion ? `${rel}?v=${encodeURIComponent(p.photoVersion)}` : rel;
+    // SIM-data protection: skip network & cache work if this exact version is already loaded.
+    if (state.loadedPersonPhotoKeys.get(nr) === pathKey && state.personPhotoUrls.has(nr)) return;
+    try {
+      const url = await mediaUrl(state.code, pathKey);
+      state.personPhotoUrls.set(nr, url);
+      state.loadedPersonPhotoKeys.set(nr, pathKey);
+    } catch {
+      /* keep fallback crop or placeholder */
+    }
+  }));
+}
+
 async function loadMedia() {
   const files = state.config.photo.files || {};
   const sharp = files.webp || files.jpg;
-  const blur = files.blurWebp || files.blurJpg;
-  const sharpUrl = await mediaUrl(state.code, sharp);
-  const blurUrl = await mediaUrl(state.code, blur);
-  ui.sharp.src = sharpUrl;
-  ui.blur.src = blurUrl;
-  if (ui.blurFill) ui.blurFill.src = blurUrl;
-  paintPhotoExtend(blurUrl);
-  ui.sharp.alt = "Familienfoto";
-  await ui.sharp.decode().catch(() => {});
-  await ui.blur.decode().catch(() => {});
-  // V1.11: garden continuation left/right instead of mirrored family members.
-  await buildPhotoScenery(ui.blur, blurUrl);
-  buildEdgeSamplers();
-  requestEdgeColors();
-  await paintHostPortrait();
-  // Prefetch masks in the background into Cache Storage.
-  for (const p of state.config.people || []) {
-    if (p.mask?.file) mediaUrl(state.code, p.mask.file).catch(() => {});
+  const sharpKey = state.config.photo.version ? `${sharp}?v=${encodeURIComponent(state.config.photo.version)}` : sharp;
+  // SIM-data protection: never re-fetch family.webp unless its version/path actually changed.
+  if (sharpKey !== state.loadedSharpKey || !ui.sharp.naturalWidth) {
+    const sharpUrl = await mediaUrl(state.code, sharpKey);
+    ui.sharp.src = sharpUrl;
+    ui.sharp.alt = "Familienporträts";
+    await ui.sharp.decode().catch(() => {});
+    state.loadedSharpKey = sharpKey;
   }
+  await loadPersonPhotos();
+  await paintHostPortrait();
+  renderGalleryWall(true);
+  if (ui.setupList && !ui.setupList.hidden) renderSetupList();
+  if (ui.addressbook && !ui.addressbook.hidden) renderAddressbook();
+}
+
+// V2.0: SIM-data-friendly remote photo & people auto-refresh (10 GB cellular SIM).
+// Only fetches /api/config (~2-3 KB gzipped JSON), throttled to >= 5 min on
+// reconnect/visibility return and 30 min when idle. Downloads 0 bytes of image
+// data when unchanged, and only fetches the specific portrait whose version changed.
+const CONFIG_REFRESH_MIN_MS = 5 * 60 * 1000;
+async function refreshConfigIfChanged({ force = false } = {}) {
+  if (!state.code || state.inCallWith || state.zoomed) return false;
+  const now = Date.now();
+  if (!force && now - state.lastConfigCheck < CONFIG_REFRESH_MIN_MS) return false;
+  state.lastConfigCheck = now;
+  try {
+    const next = await loadConfig(state.code);
+    if (Array.isArray(next.registered)) setRegisteredNrs(next.registered);
+    const nextFp = configFingerprint(next);
+    if (nextFp && nextFp !== state.configFp) {
+      state.config = next;
+      state.configFp = nextFp;
+      if (state.identity) state.identity = personByNr(state.identity.nr) || state.identity;
+      await loadMedia();
+      return true;
+    }
+  } catch {
+    /* offline or transient error — keep current wall */
+  }
+  return false;
 }
 
 function consumeInviteCode() {
@@ -1281,11 +1529,17 @@ function incomingFromUrl() {
 
 async function afterAuth(cfg, code) {
   state.config = cfg;
-  state.code = normalizeCode(code);
+  state.configFp = configFingerprint(cfg);
+  state.lastConfigCheck = Date.now();
+  if (Array.isArray(cfg.registered)) setRegisteredNrs(cfg.registered);
+  state.code = credential(code);
   localStorage.setItem(STORAGE_CODE, state.code);
+  localStorage.removeItem(STORAGE_CODE_RENEWAL);
+  setCodeNotice("");
   await loadMedia();
   const idNr = Number(localStorage.getItem(STORAGE_IDENTITY) || 0);
   state.identity = idNr ? personByNr(idNr) : null;
+  await restorePendingPhoto();
   applyKeepAlivePref();
   syncWakeLock();
   if (state.identity) connectSignaling();
@@ -1337,24 +1591,371 @@ function expectingFrom(nr) {
   return !!(e && Date.now() < e.until && Number(e.from) === Number(nr));
 }
 
-async function tryStoredCode() {
-  const stored = localStorage.getItem(STORAGE_CODE) || "";
-  const invite = consumeInviteCode();
-  const code = invite || stored;
-  if (!code) {
-    showScreen("code");
+// V2.0: Style-A 4-step Onboarding Wizard (platform -> install guide -> code -> photo+name list)
+function isStandaloneApp() {
+  return !!(window.matchMedia?.("(display-mode: standalone)")?.matches || window.navigator?.standalone === true);
+}
+
+const ONBOARD_GUIDES = {
+  iphone: {
+    title: "Auf dem iPhone installieren",
+    steps: [
+      { head: "In Safari öffnen", body: "Öffne diesen Hannafon-Link direkt in Safari (nicht in WhatsApp oder einem anderen Browser)." },
+      { head: "Teilen-Symbol antippen", body: "Tippe unten in der Mitte auf das Teilen-Symbol (Viereck mit Pfeil nach oben)." },
+      { head: "„Zum Home-Bildschirm“ wählen", body: "Scrolle ein Stück nach unten und tippe auf „Zum Home-Bildschirm“." },
+      { head: "Hinzufügen & App öffnen", body: "Tippe oben rechts auf „Hinzufügen“. Öffne danach die neue Hannafon-App auf deinem Startbildschirm." },
+    ],
+  },
+  android: {
+    title: "Auf Android installieren",
+    steps: [
+      { head: "In Chrome öffnen", body: "Öffne diesen Hannafon-Link im Chrome-Browser auf deinem Handy." },
+      { head: "Menü oben rechts antippen", body: "Tippe oben rechts auf die drei Punkte (⋮)." },
+      { head: "„App installieren“ wählen", body: "Tippe auf „App installieren“ oder „Zum Startbildschirm hinzufügen“." },
+      { head: "Installieren & App öffnen", body: "Bestätige mit „Installieren“ und öffne danach die neue Hannafon-App auf deinem Startbildschirm." },
+    ],
+  },
+};
+
+let deferredInstallPrompt = null;
+window.addEventListener("beforeinstallprompt", (ev) => {
+  ev.preventDefault();
+  deferredInstallPrompt = ev;
+  if (state.onboardPlatform === "android" && ui.btnPwaInstall) show(ui.btnPwaInstall, true);
+});
+
+function showInstallGuide(platform) {
+  const key = platform === "android" ? "android" : "iphone";
+  state.onboardPlatform = key;
+  const g = ONBOARD_GUIDES[key];
+  if (ui.guideTitle) ui.guideTitle.textContent = g.title;
+  if (ui.guideSteps) {
+    ui.guideSteps.innerHTML = "";
+    g.steps.forEach((st, i) => {
+      const li = document.createElement("li");
+      li.className = "guide-step";
+      li.innerHTML = `<span class="guide-num">${i + 1}</span><div class="guide-body"><strong></strong><span></span></div>`;
+      li.querySelector("strong").textContent = st.head;
+      li.querySelector("span").textContent = st.body;
+      ui.guideSteps.appendChild(li);
+    });
+  }
+  show(ui.btnPwaInstall, key === "android" && !!deferredInstallPrompt);
+  showScreen("onboardGuide");
+}
+
+function showCodeScreen() {
+  setCodeNotice("");
+  show(ui.btnCodeBackGuide, !isStandaloneApp());
+  showScreen("code");
+}
+
+ui.btnChooseIphone?.addEventListener("click", () => showInstallGuide("iphone"));
+ui.btnChooseAndroid?.addEventListener("click", () => showInstallGuide("android"));
+ui.btnSkipOnboard?.addEventListener("click", () => showCodeScreen());
+ui.btnGuideContinue?.addEventListener("click", () => showCodeScreen());
+ui.btnGuideBack?.addEventListener("click", () => showScreen("onboardDevice"));
+ui.btnCodeBackGuide?.addEventListener("click", () => {
+  if (state.onboardPlatform) showInstallGuide(state.onboardPlatform);
+  else showScreen("onboardDevice");
+});
+ui.btnPwaInstall?.addEventListener("click", async () => {
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  try { await deferredInstallPrompt.userChoice; } catch { /* ignore */ }
+  deferredInstallPrompt = null;
+  show(ui.btnPwaInstall, false);
+});
+
+// Step 4: "Wer bist du?" photo + name list with confirmation dialog
+function renderSetupList() {
+  if (!ui.setupPeopleList || !state.config) return;
+  ui.setupPeopleList.innerHTML = "";
+  const people = (state.config.people || [])
+    .filter((p) => p && isTappable(p))
+    .slice()
+    .sort((a, b) => String(a.name).localeCompare(String(b.name), "de"));
+  for (const p of people) {
+    const li = document.createElement("li");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "setup-person-btn";
+    btn.dataset.nr = String(p.nr);
+    btn.innerHTML =
+      `<span class="ab-avatar"><span class="ab-letter"></span></span>` +
+      `<span class="setup-person-name"></span>` +
+      `<span class="setup-person-chev" aria-hidden="true">›</span>`;
+    btn.querySelector(".setup-person-name").textContent = p.name;
+    btn.addEventListener("click", () => openSetupConfirm(p));
+    li.appendChild(btn);
+    ui.setupPeopleList.appendChild(li);
+    paintAvatar(btn.querySelector(".ab-avatar"), p);
+  }
+}
+
+function openSetupConfirm(person) {
+  state.pendingSetupPerson = person;
+  if (ui.setupConfirmTitle) ui.setupConfirmTitle.textContent = `Bist du ${person.name}?`;
+  if (ui.setupConfirmAvatar) paintAvatar(ui.setupConfirmAvatar, person);
+  show(ui.setupConfirmSheet, true);
+}
+
+function confirmIdentity(person) {
+  if (!person) return;
+  show(ui.setupConfirmSheet, false);
+  state.pendingSetupPerson = null;
+  primeMediaPermission("setup");
+  state.identity = person;
+  localStorage.setItem(STORAGE_IDENTITY, String(state.identity.nr));
+  if (!isHostPerson(person, state.config)) setPhotoRequired(person.nr);
+  applyKeepAlivePref();
+  syncWakeLock();
+  connectSignaling();
+  goHome();
+}
+
+ui.btnSetupConfirmYes?.addEventListener("click", () => confirmIdentity(state.pendingSetupPerson));
+ui.btnSetupConfirmNo?.addEventListener("click", () => {
+  state.pendingSetupPerson = null;
+  show(ui.setupConfirmSheet, false);
+});
+
+// ---- V2.0: family code rotation --------------------------------------------
+const CODE_RENEWAL_TEXT = "Der Familiencode wurde erneuert – bitte neuen Code eingeben";
+let authBooting = false;
+let authRecovery = null;
+let hostEnrollment = null;
+let hostReplaceOnEnroll = false;
+let startupRetryTimer = null;
+let lastAuthProbe = 0;
+
+function storedIdentityNr() {
+  return Number(state.identity?.nr || localStorage.getItem(STORAGE_IDENTITY) || 0);
+}
+
+function setCodeNotice(text) {
+  const lede = document.querySelector("#screen-code .lede");
+  if (lede) lede.textContent = text || "Bitte den Code eingeben, den du von der Familie bekommen hast.";
+}
+
+function showRenewalScreen() {
+  localStorage.setItem(STORAGE_CODE_RENEWAL, "1");
+  showCodeScreen();
+  setCodeNotice(CODE_RENEWAL_TEXT);
+  show(ui.btnCodeBackGuide, false);
+  ui.codeInput.value = "";
+}
+
+function transientAuthError(err) {
+  const status = Number(err?.status || 0);
+  return !status || status === 408 || status === 429 || status >= 500;
+}
+
+function sharedHostRecovery() {
+  if (!authRecovery) {
+    authRecovery = recoverHostSession().finally(() => { authRecovery = null; });
+  }
+  return authRecovery;
+}
+
+// Hanna starts the app while offline: keep her credentials and try again
+// automatically. No input required.
+function waitForStartupConnection() {
+  showCodeScreen();
+  setCodeNotice("Keine Verbindung – Hannafon verbindet sich automatisch wieder.");
+  clearTimeout(startupRetryTimer);
+  startupRetryTimer = setTimeout(retryStartup, 5000);
+}
+
+function retryStartup() {
+  clearTimeout(startupRetryTimer);
+  startupRetryTimer = null;
+  if (state.code || authBooting) return;
+  if (storedIdentityNr() === 10 && ui.code && !ui.code.hidden) tryStoredCode();
+}
+window.addEventListener("online", () => { if (startupRetryTimer) retryStartup(); });
+
+async function enrollCurrentHost() {
+  if (!state.code || !state.identity || !isHostPerson(state.identity, state.config)) return;
+  if (isHostSession(state.code) || hostEnrollment) return;
+  const code = state.code;
+  const deviceId = getDeviceId();
+  hostEnrollment = (async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await enrollHostDevice(code, deviceId, { replace: hostReplaceOnEnroll });
+        hostReplaceOnEnroll = false;
+        return;
+      } catch (err) {
+        if (err?.status === 401 || err?.status === 403) return;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+        if (state.code !== code) return;
+      }
+    }
+  })().finally(() => { hostEnrollment = null; });
+  return hostEnrollment;
+}
+
+function lockGuestForRenewal() {
+  state.signaling.close();
+  const wasActive = !!(state.inCallWith || state.group || state.outgoing || state.pendingFrom);
+  stopRingtone();
+  if (wasActive) {
+    try { hangup(true); } catch { /* ignore */ }
+  }
+  // Keep identity, device ID, photos and push subscription for after re-entry.
+  state.code = "";
+  localStorage.removeItem(STORAGE_CODE);
+  showRenewalScreen();
+}
+
+async function handleUnauthorized(used) {
+  if (authBooting || !used || !state.code || credential(used) !== state.code) return;
+  if (storedIdentityNr() !== 10) {
+    lockGuestForRenewal();
     return;
   }
+  if (isHostSession(state.code)) {
+    // Revoked device session: only a new family code can grant access again.
+    lockGuestForRenewal();
+    return;
+  }
+  const old = state.code;
+  try {
+    const session = await sharedHostRecovery();
+    if (state.code !== old) {
+      // Parallel request already switched, or the device was reset.
+      return;
+    }
+    state.code = session;
+    localStorage.setItem(STORAGE_CODE, session);
+    state.signaling.code = session;
+    state.signaling.personNr = 10;
+    state.signaling.deviceId = getDeviceId();
+    state.signaling.wanted = true;
+    state.signaling._open();
+    retryHostMediaAfterRotation();
+  } catch (err) {
+    if (state.code !== old) return;
+    if (transientAuthError(err)) return; // next reconnect/probe retries
+    lockGuestForRenewal();
+  }
+}
+onUnauthorized(handleUnauthorized);
+
+function retryHostMediaAfterRotation() {
+  if (!state.config || state.inCallWith) return;
+  // Only missing images are fetched; cached photos remain cached.
+  loadPersonPhotos()
+    .then(() => {
+      for (const p of state.config?.people || []) {
+        if (p.photoUrl) repaintPersonPhoto(p.nr);
+      }
+    })
+    .catch(() => {});
+}
+
+function probeAuth(closeCode = 0) {
+  if (authBooting || !state.code) return;
+  const now = Date.now();
+  if (closeCode !== 4001 && now - lastAuthProbe < 3000) return;
+  lastAuthProbe = now;
+  checkAuth(state.code).catch(() => {});
+}
+state.signaling.onDisconnect = probeAuth;
+
+async function tryStoredCode() {
+  if (authBooting) return;
+  clearTimeout(startupRetryTimer);
+  startupRetryTimer = null;
+  authBooting = true;
+  try {
+    await startWithStoredCode();
+  } finally {
+    authBooting = false;
+  }
+}
+
+async function startWithStoredCode() {
+  const stored = localStorage.getItem(STORAGE_CODE) || "";
+  const invite = consumeInviteCode();
+  const identity = Number(localStorage.getItem(STORAGE_IDENTITY) || 0);
+  const code = invite || stored;
+
+  if (!code) {
+    // The previous app version (V1.12) erased an expired code on startup,
+    // but identity and device ID remain.
+    if (identity === 10 && localStorage.getItem(STORAGE_DEVICE)) {
+      await recoverHostAtStartup(false);
+      return;
+    }
+    if (identity || localStorage.getItem(STORAGE_CODE_RENEWAL)) {
+      showRenewalScreen();
+      return;
+    }
+    if (isStandaloneApp()) showCodeScreen();
+    else showScreen("onboardDevice");
+    return;
+  }
+
   try {
     const cfg = stored && !invite ? await loadConfig(code) : await auth(code);
+    if (invite && identity === 10) hostReplaceOnEnroll = true;
     await afterAuth(cfg, code);
-  } catch {
+  } catch (err) {
+    if (identity === 10) {
+      if (transientAuthError(err)) {
+        waitForStartupConnection();
+        return;
+      }
+      // Hanna's own registered device: continue automatically.
+      const recovered = await recoverHostAtStartup(!!invite);
+      if (recovered) return;
+      if (invite) {
+        ui.codeError.textContent = "Der Link-Code war ungültig.";
+        show(ui.codeError, true);
+      }
+      return;
+    }
+
+    if (identity && !transientAuthError(err)) {
+      localStorage.removeItem(STORAGE_CODE);
+      showRenewalScreen();
+      if (invite) {
+        ui.codeError.textContent = "Der Link-Code war ungültig.";
+        show(ui.codeError, true);
+      }
+      return;
+    }
     localStorage.removeItem(STORAGE_CODE);
-    showScreen("code");
+    showCodeScreen();
     if (invite) {
       ui.codeError.textContent = "Der Link-Code war ungültig.";
       show(ui.codeError, true);
     }
+  }
+}
+
+async function recoverHostAtStartup(fromInvite) {
+  try {
+    const session = await sharedHostRecovery();
+    localStorage.setItem(STORAGE_CODE, session);
+    const cfg = await loadConfig(session);
+    hostReplaceOnEnroll = false;
+    await afterAuth(cfg, session);
+    return true;
+  } catch (err) {
+    if (transientAuthError(err)) {
+      waitForStartupConnection();
+      return true;
+    }
+    localStorage.removeItem(STORAGE_CODE);
+    showRenewalScreen();
+    if (fromInvite) {
+      ui.codeError.textContent = "Der Link-Code war ungültig.";
+      show(ui.codeError, true);
+    }
+    return false;
   }
 }
 
@@ -1364,7 +1965,12 @@ ui.codeForm.addEventListener("submit", async (ev) => {
   const raw = ui.codeInput.value;
   try {
     const cfg = await auth(raw);
+    clearTimeout(startupRetryTimer);
+    startupRetryTimer = null;
+    if (Number(localStorage.getItem(STORAGE_IDENTITY) || 0) === 10) hostReplaceOnEnroll = true;
     await afterAuth(cfg, raw);
+    ui.codeInput.value = "";
+    setCodeNotice("");
   } catch (err) {
     ui.codeError.textContent = err.message || "ungültiger Code";
     show(ui.codeError, true);
@@ -1378,6 +1984,7 @@ ui.btnConfirm.addEventListener("click", () => {
   primeMediaPermission("setup");
   state.identity = state.zoomed;
   localStorage.setItem(STORAGE_IDENTITY, String(state.identity.nr));
+  if (!isHostPerson(state.identity, state.config)) setPhotoRequired(state.identity.nr);
   applyKeepAlivePref();
   syncWakeLock();
   connectSignaling();
@@ -1385,10 +1992,12 @@ ui.btnConfirm.addEventListener("click", () => {
 });
 
 ui.btnCall.addEventListener("click", () => {
+  warmRemotePlayback();
   if (state.zoomed) startCall(state.zoomed);
 });
 
 ui.btnCallHost.addEventListener("click", () => {
+  warmRemotePlayback();
   const host = hostPerson();
   if (host) startCall(host);
 });
@@ -1408,6 +2017,7 @@ ui.btnAddMore.addEventListener("click", (ev) => {
 });
 ui.btnGroupCall.addEventListener("click", (ev) => {
   ev.stopPropagation();
+  warmRemotePlayback();
   startFromSelection();
 });
 ui.btnAddressbook.addEventListener("click", (ev) => {
@@ -1573,82 +2183,6 @@ for (const ev of ["loadedmetadata", "resize"]) ui.remoteVideo.addEventListener(e
 const STATUS_BAR = "#000000";
 const CREAM = "#F6EFE3";
 const CALL_BG = "#111111";
-const edgeSamplers = { sharp: null, blur: null };
-
-function buildSampler(img) {
-  try {
-    if (!img?.naturalWidth) return null;
-    const w = 96;
-    const h = Math.max(8, Math.round((w * img.naturalHeight) / img.naturalWidth));
-    const c = document.createElement("canvas");
-    c.width = w;
-    c.height = h;
-    const ctx = c.getContext("2d", { willReadFrequently: true });
-    ctx.drawImage(img, 0, 0, w, h);
-    return { w, h, data: ctx.getImageData(0, 0, w, h).data };
-  } catch {
-    return null; // tainted or unsupported: keep the fallback colours
-  }
-}
-
-function buildEdgeSamplers() {
-  edgeSamplers.sharp = buildSampler(ui.sharp);
-  edgeSamplers.blur = buildSampler(ui.blur) || edgeSamplers.sharp;
-}
-
-function toHex(r, g, b) {
-  const h = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0");
-  return `#${h(r)}${h(g)}${h(b)}`;
-}
-
-// Average colour of a band of the photo, in fractions of the photo (0..1).
-function sampleBand(sampler, fx0, fx1, fy0, fy1) {
-  if (!sampler) return null;
-  const { w, h, data } = sampler;
-  const x0 = Math.max(0, Math.min(w - 1, Math.floor(Math.min(fx0, fx1) * w)));
-  const x1 = Math.max(x0 + 1, Math.min(w, Math.ceil(Math.max(fx0, fx1) * w)));
-  const y0 = Math.max(0, Math.min(h - 1, Math.floor(Math.min(fy0, fy1) * h)));
-  const y1 = Math.max(y0 + 1, Math.min(h, Math.ceil(Math.max(fy0, fy1) * h)));
-  let r = 0, g = 0, b = 0, n = 0;
-  for (let y = y0; y < y1; y++) {
-    for (let x = x0; x < x1; x++) {
-      const i = (y * w + x) * 4;
-      r += data[i];
-      g += data[i + 1];
-      b += data[i + 2];
-      n++;
-    }
-  }
-  return n ? toHex(r / n, g / n, b / n) : null;
-}
-
-// Which part of the photo touches the top and bottom edge of the screen right now.
-function visibleEdgeColors() {
-  const layout = state.layout;
-  if (!layout || !layout.dw || !layout.dh) return null;
-  const sampler = state.zoomed ? edgeSamplers.blur : edgeSamplers.sharp;
-  if (!sampler) return null;
-  const v = currentView();
-  const W = ui.stage.clientWidth;
-  const H = ui.stage.clientHeight;
-  const toFx = (cx) => (cx - layout.ox - v.tx) / v.s / layout.dw;
-  const toFy = (cy) => (cy - layout.oy - v.ty) / v.s / layout.dh;
-  let fx0 = Math.max(0, toFx(0));
-  let fx1 = Math.min(1, toFx(W));
-  if (fx1 - fx0 < 0.02) { fx0 = Math.max(0, Math.min(fx0, 0.98)); fx1 = Math.min(1, fx0 + 0.02); }
-  const band = 0.025;
-  let fyTop = toFy(0);
-  let fyBot = toFy(H);
-  if (state.zoomed) {
-    // Zoomed views may extend past the photo (mirrored): use the nearest real row.
-    fyTop = Math.min(1 - band, Math.max(0, fyTop));
-    fyBot = Math.min(1, Math.max(band, fyBot));
-  }
-  const top = fyTop < -0.002 ? null : sampleBand(sampler, fx0, fx1, fyTop, fyTop + band);
-  const bottom = fyBot > 1.002 ? null : sampleBand(sampler, fx0, fx1, fyBot - band, fyBot);
-  return { top, bottom };
-}
-
 function setEdgeColors(top, bottom) {
   // V1.07: every theme-color meta (plain, light, dark) stays black.
   for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
@@ -1663,19 +2197,11 @@ function setEdgeColors(top, bottom) {
 function updateEdgeColors() {
   const screen = state.screen;
   if (screen === "call") return setEdgeColors(CALL_BG, CALL_BG);
-  const onPhoto = (screen === "photo" || screen === "incoming") && !ui.photo.hidden;
-  if (!onPhoto || !ui.addressbook.hidden) return setEdgeColors(CREAM, CREAM);
-  const c = visibleEdgeColors();
-  setEdgeColors(c?.top || CREAM, c?.bottom || CREAM);
+  setEdgeColors(CREAM, CREAM);
 }
 
-let edgeRaf = 0;
 function requestEdgeColors() {
-  if (edgeRaf) return;
-  edgeRaf = requestAnimationFrame(() => {
-    edgeRaf = 0;
-    updateEdgeColors();
-  });
+  updateEdgeColors();
 }
 
 // ---------------------------------------------------------------------------
@@ -1726,10 +2252,15 @@ async function fullReset() {
     /* ignore */
   }
   localStorage.removeItem(STORAGE_CODE);
+  localStorage.removeItem(STORAGE_HOST_SECRET);
+  localStorage.removeItem(STORAGE_CODE_RENEWAL);
   localStorage.removeItem(STORAGE_IDENTITY);
   localStorage.removeItem(STORAGE_DEVICE);
   localStorage.removeItem(STORAGE_MISSED);
   localStorage.removeItem(STORAGE_KEEPALIVE);
+  localStorage.removeItem(STORAGE_REGISTERED);
+  localStorage.removeItem(STORAGE_PHOTO_REQUIRED);
+  await clearPendingPhoto();
   await clearMediaCache();
   revokeMedia();
   location.reload();
@@ -1755,6 +2286,13 @@ function connectSignaling() {
   state.signaling.on("missed", onMissed);
   state.signaling.on("callee-offline", onCalleeOffline);
   state.signaling.on("callee-ringing", onCalleeRinging);
+  state.signaling.on("registered", (d) => {
+    if (!state.registeredPinned && Array.isArray(d?.nrs)) setRegisteredNrs(d.nrs);
+    enrollCurrentHost();
+  });
+  state.signaling.on("auth-expired", () => probeAuth(4001));
+  state.signaling.on("photo", (d) => { applyRemotePhoto(d); });
+  state.signaling.on("open", () => { refreshConfigIfChanged(); retryPendingPhoto(); });
 }
 
 // V1.12: the Worker saw no live device of the person we are calling. The call
@@ -1824,20 +2362,143 @@ function peerHandlers(peerNr) {
       }),
     onTrack: (stream) => {
       state.remoteStream = stream;
-      ui.remoteVideo.srcObject = stream;
-      ui.remoteVideo.play().catch(() => {});
+      if (ui.remoteVideo.srcObject !== stream) ui.remoteVideo.srcObject = stream;
+      bindRemoteTrackEvents(stream);
+      tryPlayRemote();
     },
     onState: (s) => {
       if (s === "connected") {
         ui.callStatus.textContent = "";
         // V1.09: (re)apply the 1:1 send cap once negotiated (WebKit).
         if (state.pc && !state.group) applySendCaps(state.pc, 1);
+        tryPlayRemote();
       }
       if (s === "failed" || s === "disconnected") {
         ui.callStatus.textContent = "Verbindung unterbrochen";
       }
     },
   };
+}
+
+
+// V2.0: fetch /api/config fresh before every call / answer (2 s timeout) so the
+// newest STUN/TURN servers are used; on timeout/offline keep the last known
+// config. Only ICE servers (and registered list) are taken over, so no photo
+// or wall work happens here.
+async function refreshIceBeforeCall() {
+  if (!state.code || !state.config) return;
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = setTimeout(() => { try { ctrl?.abort(); } catch { /* ignore */ } }, 2000);
+  try {
+    const res = await fetch(`${apiOrigin()}/api/config`, {
+      headers: codeHeaders(state.code, false),
+      cache: "no-store",
+      signal: ctrl?.signal,
+    });
+    if (res.status === 401) {
+      if (storedIdentityNr() === 10 && !isHostSession(state.code)) {
+        await handleUnauthorized(state.code);
+      } else {
+        reportUnauthorized(state.code);
+      }
+    }
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok && Array.isArray(data.iceServers) && data.iceServers.length) {
+      state.config.iceServers = data.iceServers;
+      state.iceRefreshedAt = Date.now();
+    }
+  } catch {
+    /* timeout / offline: keep last known ICE servers */
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---- V2.0 iPad playback -----------------------------------------------------
+const remoteAudioNodes = new Map(); // video element -> { src, gain }
+let remoteWarmed = false;
+
+function remoteVideos() {
+  const list = [];
+  if (ui.remoteVideo && ui.remoteVideo.srcObject && !state.group) list.push(ui.remoteVideo);
+  if (state.group && ui.callGrid) list.push(...ui.callGrid.querySelectorAll("video"));
+  return list.filter((v) => v && v.srcObject);
+}
+
+// Called synchronously inside the tap on Anrufen / Annehmen (user gesture).
+function warmRemotePlayback() {
+  remoteWarmed = true;
+  const v = ui.remoteVideo;
+  if (!v) return;
+  v.setAttribute("playsinline", "");
+  v.setAttribute("webkit-playsinline", "");
+  v.playsInline = true;
+  try {
+    const p = v.play();
+    if (p && p.catch) p.catch(() => {});
+  } catch { /* ignore */ }
+  try { sharedAudioContext?.()?.resume?.()?.catch?.(() => {}); } catch { /* ignore */ }
+}
+
+function stopRemoteAudioFallback(v) {
+  const node = remoteAudioNodes.get(v);
+  if (!node) return;
+  try { node.src.disconnect(); } catch { /* ignore */ }
+  remoteAudioNodes.delete(v);
+  if (v) v.muted = false;
+}
+
+function routeRemoteAudioViaContext(v) {
+  const stream = v.srcObject;
+  if (!stream || !stream.getAudioTracks || !stream.getAudioTracks().length) return false;
+  const ctx = sharedAudioContext ? sharedAudioContext() : null;
+  if (!ctx) return false;
+  const existing = remoteAudioNodes.get(v);
+  if (existing && existing.stream === stream) return true;
+  if (existing) stopRemoteAudioFallback(v);
+  try {
+    const src = ctx.createMediaStreamSource(stream);
+    src.connect(ctx.destination);
+    remoteAudioNodes.set(v, { src, stream });
+    if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Try to start remote playback; if the browser blocks unmuted playback, play
+// the video muted and route the sound through the unlocked AudioContext.
+async function tryPlayRemote() {
+  for (const v of remoteVideos()) {
+    v.setAttribute("playsinline", "");
+    v.setAttribute("webkit-playsinline", "");
+    if (!v.paused && v.readyState >= 2 && !v.muted) continue;
+    try {
+      if (!remoteAudioNodes.has(v)) v.muted = false;
+      await v.play();
+    } catch {
+      try {
+        v.muted = true;
+        await v.play();
+        routeRemoteAudioViaContext(v);
+      } catch {
+        /* retried on next connected/unmute/tap */
+      }
+    }
+  }
+}
+
+function bindRemoteTrackEvents(stream) {
+  if (!stream || stream._playbackBound) return;
+  stream._playbackBound = true;
+  for (const t of stream.getTracks()) {
+    t.addEventListener("unmute", () => tryPlayRemote());
+  }
+  stream.addEventListener?.("addtrack", (ev) => {
+    ev.track?.addEventListener?.("unmute", () => tryPlayRemote());
+    tryPlayRemote();
+  });
 }
 
 async function startCall(person) {
@@ -1859,6 +2520,7 @@ async function startCall(person) {
     return;
   }
   hangup(false);
+  await refreshIceBeforeCall();
   state.inCallWith = person;
   state.outgoing = true;
   state.callId = (crypto.randomUUID && crypto.randomUUID()) || `c-${Date.now()}`;
@@ -1997,12 +2659,16 @@ async function onRemoteIce(data) {
   if (state.pc && data.candidate) await addIce(state.pc, data.candidate);
 }
 
-ui.btnAccept.addEventListener("click", () => acceptIncoming());
+ui.btnAccept.addEventListener("click", () => {
+  warmRemotePlayback();
+  acceptIncoming();
+});
 
 async function acceptIncoming() {
   stopRingtone();
   show(ui.ringHint, false);
   ui.incoming?.classList.remove("is-waiting-audio");
+  await refreshIceBeforeCall();
   const from = state.pendingFrom;
   const offer = state.pendingOffer;
   if (!from || !offer) return;
@@ -2118,6 +2784,7 @@ function hangup(remote) {
   state.remoteStream = null;
   ui.localVideo.srcObject = null;
   ui.remoteVideo.srcObject = null;
+  stopRemoteAudioFallback(ui.remoteVideo);
   state.inCallWith = null;
   state.outgoing = false;
   state.pendingFrom = null;
@@ -2153,7 +2820,10 @@ function joinNames(names) {
 }
 
 function canSelect(person) {
-  return !!(person && isTappable(person) && person.callable && !isHostPerson(person, state.config));
+  return !!(
+    person && isTappable(person) && person.callable && !isHostPerson(person, state.config) &&
+    (state.mode !== "host" || isPersonRegistered(person.nr))
+  );
 }
 
 // ---- select mode on the photo ----------------------------------------------
@@ -2283,6 +2953,8 @@ function groupPeerHandlers(nr) {
       if (!p) return;
       p.stream = stream;
       renderGrid();
+      bindRemoteTrackEvents(stream);
+      tryPlayRemote();
     },
     onState: (s) => {
       const p = groupPeer(peerNr);
@@ -2291,6 +2963,7 @@ function groupPeerHandlers(nr) {
       if (s === "connected") {
         ui.callStatus.textContent = "";
         applySendCaps(p.pc, groupRemoteCount());
+        tryPlayRemote();
       }
     },
   };
@@ -2304,6 +2977,7 @@ async function startGroupCall(people) {
     return;
   }
   hangup(false);
+  await refreshIceBeforeCall();
   const id = (crypto.randomUUID && crypto.randomUUID()) || `g-${Date.now()}`;
   const members = list.map((p) => Number(p.nr));
   const g = {
@@ -2695,6 +3369,8 @@ function keepAlivePref() {
 }
 
 function applyKeepAlivePref() {
+  const isHost = !!(state.identity && state.config && isHostPerson(state.identity, state.config));
+  setRingtoneSrc(isHost ? "./sounds/ringtone-hanna.m4a" : "./sounds/ringtone.m4a");
   setKeepAliveAllowed(keepAlivePref());
   syncKeepToggle();
 }
@@ -2800,8 +3476,11 @@ async function disconnectThisDevice() {
     /* ignore */
   }
   localStorage.removeItem(STORAGE_IDENTITY);
+  localStorage.removeItem(STORAGE_HOST_SECRET);
   localStorage.removeItem(STORAGE_MISSED);
   localStorage.removeItem(STORAGE_KEEPALIVE);
+  localStorage.removeItem(STORAGE_PHOTO_REQUIRED);
+  clearPendingPhoto();
   state.missed = [];
   state.identity = null;
   applyKeepAlivePref();
@@ -2811,74 +3490,6 @@ async function disconnectThisDevice() {
   show(ui.disconnectSheet, false);
   goHome();
 }
-
-(function bindPhotoGestures() {
-  const pointers = new Map();
-  let lastDist = 0;
-
-  function active() {
-    return !state.zoomed && pinchAllowed();
-  }
-
-  ui.stage.addEventListener("pointerdown", (ev) => {
-    if (!active()) return;
-    pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-    state.gestureMoved = false;
-    ui.stack.style.transition = "none";
-    if (pointers.size === 2) {
-      const pts = [...pointers.values()];
-      lastDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-    }
-    try { ui.stage.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
-  });
-
-  ui.stage.addEventListener("pointermove", (ev) => {
-    if (!pointers.has(ev.pointerId)) return;
-    const prev = pointers.get(ev.pointerId);
-    pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-    if (!active()) return;
-    if (pointers.size === 2) {
-      const pts = [...pointers.values()];
-      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-      if (lastDist > 0 && dist > 0) {
-        const midX = (pts[0].x + pts[1].x) / 2;
-        const midY = (pts[0].y + pts[1].y) / 2;
-        zoomAtPoint(midX, midY, dist / lastDist);
-        state.gestureMoved = true;
-      }
-      lastDist = dist;
-      ev.preventDefault();
-      return;
-    }
-    const dx = ev.clientX - prev.x;
-    const dy = ev.clientY - prev.y;
-    if (Math.hypot(dx, dy) > 6) state.gestureMoved = true;
-    if ((state.nav.s || 1) > 1.01) {
-      state.nav.x += dx;
-      state.nav.y += dy;
-      clampNav();
-      applyNavTransform();
-    }
-  });
-
-  const endPtr = (ev) => {
-    pointers.delete(ev.pointerId);
-    lastDist = 0;
-  };
-  ui.stage.addEventListener("pointerup", endPtr);
-  ui.stage.addEventListener("pointercancel", endPtr);
-
-  ui.stage.addEventListener(
-    "wheel",
-    (ev) => {
-      if (!active()) return;
-      ev.preventDefault();
-      ui.stack.style.transition = "none";
-      zoomAtPoint(ev.clientX, ev.clientY, ev.deltaY < 0 ? 1.08 : 1 / 1.08);
-    },
-    { passive: false }
-  );
-})();
 
 // V1.06: no page zoom (Safari pinch, double-tap, trackpad ctrl+wheel). The
 // viewport meta and touch-action already ask for this; iOS honours these
@@ -2915,9 +3526,364 @@ function reviveSignaling() {
   syncWakeLock();
   if (!state.identity || !state.config || state.inCallWith) return;
   state.signaling.reconnect();
+  refreshConfigIfChanged();
 }
+setInterval(() => {
+  if (document.visibilityState === "visible" && state.identity && !state.inCallWith) {
+    refreshConfigIfChanged();
+  }
+}, 30 * 60 * 1000);
 document.addEventListener("visibilitychange", reviveSignaling);
 window.addEventListener("pageshow", (ev) => { if (ev.persisted) reviveSignaling(); });
+
+
+// ---------------------------------------------------------------------------
+// V2.0: self photo — guests choose/take a portrait for Hanna's wall.
+// Mandatory right after the first "Wer bist du?" confirmation (never Hanna #10),
+// later changeable via Einstellungen → "Mein Foto ändern".
+// ---------------------------------------------------------------------------
+const STORAGE_PHOTO_REQUIRED = "hannafon-photo-required-v1";
+
+function photoRequiredFor(nr) {
+  try {
+    return Number(localStorage.getItem(STORAGE_PHOTO_REQUIRED) || 0) === Number(nr) && Number(nr) > 0;
+  } catch {
+    return false;
+  }
+}
+function setPhotoRequired(nr) {
+  try { localStorage.setItem(STORAGE_PHOTO_REQUIRED, String(nr)); } catch { /* ignore */ }
+}
+function clearPhotoRequired() {
+  try { localStorage.removeItem(STORAGE_PHOTO_REQUIRED); } catch { /* ignore */ }
+}
+
+const selfPhoto = {
+  required: false,
+  person: null,
+  source: null,
+  crop: { zoom: 1, ox: 0, oy: 0 },
+  blob: null,
+  previewUrl: "",
+  pointers: new Map(),
+  pinch: null,
+  uploading: false,
+};
+
+const spUi = {
+  choose: $("selfphoto-choose"),
+  cropStep: $("selfphoto-crop"),
+  preview: $("selfphoto-preview"),
+  kicker: $("selfphoto-kicker"),
+  current: $("selfphoto-current"),
+  error: $("selfphoto-error"),
+  requiredNote: $("selfphoto-required-note"),
+  cancel: $("btn-selfphoto-cancel"),
+  camBtn: $("btn-photo-camera"),
+  galBtn: $("btn-photo-gallery"),
+  camInput: $("input-photo-camera"),
+  galInput: $("input-photo-gallery"),
+  stage: $("crop-stage"),
+  canvas: $("crop-canvas"),
+  zoom: $("crop-zoom"),
+  cropNext: $("btn-crop-next"),
+  cropOther: $("btn-crop-other"),
+  prevOval: $("selfphoto-preview-oval"),
+  prevRect: $("selfphoto-preview-rect"),
+  ok: $("btn-photo-ok"),
+  recrop: $("btn-photo-recrop"),
+  changeBtn: $("btn-change-photo"),
+};
+
+function showSelfPhotoStep(step) {
+  show(spUi.choose, step === "choose");
+  show(spUi.cropStep, step === "crop");
+  show(spUi.preview, step === "preview");
+}
+
+function paintSelfPhotoCurrent() {
+  const el = spUi.current;
+  if (!el || !selfPhoto.person) return;
+  const url = state.personPhotoUrls.get(Number(selfPhoto.person.nr));
+  el.classList.toggle("selfphoto-empty", !url);
+  el.style.backgroundImage = url ? `url("${url}")` : "";
+  const icon = el.querySelector(".selfphoto-empty-icon");
+  if (icon) icon.style.display = url ? "none" : "";
+}
+
+function openSelfPhoto({ required }) {
+  if (!state.identity || isHostPerson(state.identity, state.config)) return;
+  selfPhoto.required = !!required;
+  selfPhoto.person = state.identity;
+  selfPhoto.blob = null;
+  show(spUi.error, false);
+  if (spUi.kicker) spUi.kicker.textContent = required ? "Schritt 5 · Dein Foto" : "Mein Foto";
+  show(spUi.requiredNote, !!required);
+  show(spUi.cancel, !required);
+  paintSelfPhotoCurrent();
+  showSelfPhotoStep("choose");
+  show(ui.ringSheet, false);
+  state.mode = required ? "setup" : state.mode;
+  showScreen("selfPhoto");
+}
+
+async function onSelfPhotoFile(input) {
+  const file = input.files && input.files[0];
+  input.value = "";
+  if (!file) return;
+  show(spUi.error, false);
+  try {
+    const src = await decodeImageFile(file);
+    if (selfPhoto.source && typeof selfPhoto.source.close === "function") selfPhoto.source.close();
+    selfPhoto.source = src;
+    selfPhoto.crop = { zoom: 1, ox: 0, oy: 0 };
+    if (spUi.zoom) spUi.zoom.value = "1";
+    showSelfPhotoStep("crop");
+    requestAnimationFrame(() => drawCrop());
+  } catch {
+    if (spUi.error) spUi.error.textContent = "Dieses Bild konnte nicht gelesen werden. Bitte ein anderes Foto wählen.";
+    show(spUi.error, true);
+    showSelfPhotoStep("choose");
+  }
+}
+
+// Crop geometry: the portrait frame is 5:6. At zoom 1 the image covers the
+// frame; offsets are in CSS px of the stage. The oval guide shows how oval
+// wall frames will mask the portrait.
+function cropGeometry() {
+  const stage = spUi.stage;
+  const rect = stage.getBoundingClientRect();
+  const fw = rect.width || 300;
+  const fh = rect.height || fw * 1.2;
+  const { w: iw, h: ih } = sourceSize(selfPhoto.source);
+  const base = Math.max(fw / iw, fh / ih);
+  const scale = base * selfPhoto.crop.zoom;
+  const maxOx = Math.max(0, (iw * scale - fw) / 2);
+  const maxOy = Math.max(0, (ih * scale - fh) / 2);
+  selfPhoto.crop.ox = Math.min(maxOx, Math.max(-maxOx, selfPhoto.crop.ox));
+  selfPhoto.crop.oy = Math.min(maxOy, Math.max(-maxOy, selfPhoto.crop.oy));
+  return { fw, fh, iw, ih, scale };
+}
+
+function drawCrop() {
+  if (!selfPhoto.source || !spUi.canvas) return;
+  const { fw, fh, iw, ih, scale } = cropGeometry();
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const cw = Math.round(fw * dpr);
+  const ch = Math.round(fh * dpr);
+  if (spUi.canvas.width !== cw || spUi.canvas.height !== ch) {
+    spUi.canvas.width = cw;
+    spUi.canvas.height = ch;
+  }
+  const ctx = spUi.canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#2a211a";
+  ctx.fillRect(0, 0, fw, fh);
+  ctx.imageSmoothingQuality = "high";
+  const dw = iw * scale;
+  const dh = ih * scale;
+  ctx.drawImage(selfPhoto.source, (fw - dw) / 2 + selfPhoto.crop.ox, (fh - dh) / 2 + selfPhoto.crop.oy, dw, dh);
+}
+
+function cropSourceRect() {
+  const { fw, fh, iw, ih, scale } = cropGeometry();
+  const sw = fw / scale;
+  const sh = fh / scale;
+  const left = (fw - iw * scale) / 2 + selfPhoto.crop.ox;
+  const top = (fh - ih * scale) / 2 + selfPhoto.crop.oy;
+  return { sx: -left / scale, sy: -top / scale, sw, sh };
+}
+
+function setCropZoom(z, anchor) {
+  const prev = selfPhoto.crop.zoom;
+  const next = Math.min(4, Math.max(1, z));
+  if (anchor) {
+    // keep the point under the fingers stable
+    const r = next / prev;
+    selfPhoto.crop.ox = anchor.x + (selfPhoto.crop.ox - anchor.x) * r;
+    selfPhoto.crop.oy = anchor.y + (selfPhoto.crop.oy - anchor.y) * r;
+  }
+  selfPhoto.crop.zoom = next;
+  if (spUi.zoom) spUi.zoom.value = String(next);
+  drawCrop();
+}
+
+function bindCropGestures() {
+  const stage = spUi.stage;
+  if (!stage) return;
+  const pts = selfPhoto.pointers;
+  const center = () => {
+    const r = stage.getBoundingClientRect();
+    return { r };
+  };
+  stage.addEventListener("pointerdown", (ev) => {
+    stage.setPointerCapture?.(ev.pointerId);
+    pts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (pts.size === 2) {
+      const [a, b] = [...pts.values()];
+      selfPhoto.pinch = { dist: Math.hypot(a.x - b.x, a.y - b.y), zoom: selfPhoto.crop.zoom };
+    }
+  });
+  stage.addEventListener("pointermove", (ev) => {
+    if (!pts.has(ev.pointerId) || !selfPhoto.source) return;
+    const prev = pts.get(ev.pointerId);
+    pts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (pts.size === 1) {
+      selfPhoto.crop.ox += ev.clientX - prev.x;
+      selfPhoto.crop.oy += ev.clientY - prev.y;
+      drawCrop();
+    } else if (pts.size === 2 && selfPhoto.pinch) {
+      const [a, b] = [...pts.values()];
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      const { r } = center();
+      const mx = (a.x + b.x) / 2 - r.left - r.width / 2;
+      const my = (a.y + b.y) / 2 - r.top - r.height / 2;
+      if (selfPhoto.pinch.dist > 0) setCropZoom(selfPhoto.pinch.zoom * (dist / selfPhoto.pinch.dist), { x: mx, y: my });
+    }
+  });
+  const up = (ev) => {
+    pts.delete(ev.pointerId);
+    if (pts.size < 2) selfPhoto.pinch = null;
+  };
+  stage.addEventListener("pointerup", up);
+  stage.addEventListener("pointercancel", up);
+  stage.addEventListener("wheel", (ev) => {
+    if (!selfPhoto.source) return;
+    ev.preventDefault();
+    setCropZoom(selfPhoto.crop.zoom * (ev.deltaY < 0 ? 1.06 : 0.94));
+  }, { passive: false });
+  spUi.zoom?.addEventListener("input", () => setCropZoom(Number(spUi.zoom.value) || 1));
+  window.addEventListener("resize", () => { if (ui.selfPhoto && !ui.selfPhoto.hidden && !spUi.cropStep.hidden) drawCrop(); });
+}
+
+async function showSelfPhotoPreview() {
+  if (!selfPhoto.source) return;
+  try {
+    const blob = await encodeCrop(selfPhoto.source, cropSourceRect());
+    selfPhoto.blob = blob;
+    if (selfPhoto.previewUrl) URL.revokeObjectURL(selfPhoto.previewUrl);
+    selfPhoto.previewUrl = URL.createObjectURL(blob);
+    spUi.prevOval.src = selfPhoto.previewUrl;
+    spUi.prevRect.src = selfPhoto.previewUrl;
+    showSelfPhotoStep("preview");
+  } catch {
+    showSelfPhotoStep("choose");
+  }
+}
+
+async function acceptSelfPhoto() {
+  if (!selfPhoto.blob || !state.identity) return;
+  const nr = Number(state.identity.nr);
+  const blob = selfPhoto.blob;
+  // Show it locally right away (no extra download needed).
+  const localUrl = URL.createObjectURL(blob);
+  state.personPhotoUrls.set(nr, localUrl);
+  state.loadedPersonPhotoKeys.set(nr, `local:${Date.now()}`);
+  await savePendingPhoto({ nr, blob, type: blob.type, saved: Date.now() });
+  clearPhotoRequired();
+  selfPhoto.required = false;
+  goHome();
+  retryPendingPhoto({ force: true });
+}
+
+// Upload the locally stored photo; on failure keep it and retry later
+// (reconnect, back online, app returns to foreground). Never blocks the user.
+async function restorePendingPhoto() {
+  if (!state.identity || isHostPerson(state.identity, state.config)) return;
+  const pending = await loadPendingPhoto();
+  if (!pending?.blob || Number(pending.nr) !== Number(state.identity.nr)) return;
+  const nr = Number(pending.nr);
+  if (String(state.loadedPersonPhotoKeys.get(nr) || "").startsWith("local:")) return;
+  state.personPhotoUrls.set(nr, URL.createObjectURL(pending.blob));
+  state.loadedPersonPhotoKeys.set(nr, `local:${pending.saved || Date.now()}`);
+}
+
+async function retryPendingPhoto({ force = false } = {}) {
+  if (selfPhoto.uploading || !state.code || !state.identity) return;
+  if (isHostPerson(state.identity, state.config)) return;
+  const pending = await loadPendingPhoto();
+  if (!pending || !pending.blob) return;
+  if (Number(pending.nr) !== Number(state.identity.nr)) {
+    await clearPendingPhoto();
+    return;
+  }
+  if (!force && navigator.onLine === false) return;
+  selfPhoto.uploading = true;
+  try {
+    const blob = pending.blob instanceof Blob ? pending.blob : new Blob([pending.blob], { type: pending.type || "image/webp" });
+    const res = await uploadPhoto(state.code, { nr: pending.nr, deviceId: getDeviceId(), blob });
+    if (res.ok) {
+      await clearPendingPhoto();
+      const p = personByNr(pending.nr);
+      if (p && res.data?.photoVersion) {
+        p.photoUrl = res.data.photoUrl;
+        p.photoVersion = String(res.data.photoVersion);
+        p.hasPhoto = true;
+        // Mark this version as already loaded: the local blob is the same image.
+        const rel = String(p.photoUrl).replace(/^\/?api\/media\//, "");
+        state.loadedPersonPhotoKeys.set(Number(p.nr), `${rel}?v=${encodeURIComponent(p.photoVersion)}`);
+        state.configFp = configFingerprint(state.config);
+      }
+    } else if (res.status === 413 || res.status === 415 || res.status === 400) {
+      await clearPendingPhoto(); // permanently rejected, retrying won't help
+    }
+  } catch {
+    /* offline: keep pending */
+  } finally {
+    selfPhoto.uploading = false;
+  }
+}
+
+// Live update from the Worker: { type: "photo", nr, photoVersion, photoUrl }.
+// Only the one changed portrait is fetched; everything else stays untouched.
+async function applyRemotePhoto(d) {
+  const nr = Number(d?.nr) || 0;
+  if (!nr || !state.config) return;
+  const p = personByNr(nr);
+  if (!p) return;
+  const version = d.photoVersion != null ? String(d.photoVersion) : null;
+  const url = d.photoUrl || p.photoUrl;
+  if (url && version && p.photoUrl === url && String(p.photoVersion || "") === version && state.personPhotoUrls.has(nr)) return;
+  if (url) p.photoUrl = url;
+  if (version) p.photoVersion = version;
+  if (url) p.hasPhoto = true;
+  state.configFp = configFingerprint(state.config);
+  await loadPersonPhotos();
+  repaintPersonPhoto(nr);
+}
+
+// Repaint only the affected frame / avatars (iPad Pro 2018 friendly).
+function repaintPersonPhoto(nr) {
+  const p = personByNr(nr);
+  if (!p) return;
+  const item = ui.wallCanvas?.querySelector(`.wall-item[data-nr="${nr}"]`);
+  if (item) {
+    const st = galleryStyleFor(item.dataset.nr);
+    paintPortrait(item.querySelector(".frame-art"), p, st.size);
+  }
+  for (const row of document.querySelectorAll(`.ab-row[data-nr="${nr}"] .ab-avatar, .setup-person-btn[data-nr="${nr}"] .ab-avatar`)) {
+    paintAvatar(row, p);
+  }
+  if (ui.setupConfirmAvatar && Number(state.pendingSetupPerson?.nr) === Number(nr)) paintAvatar(ui.setupConfirmAvatar, p);
+  if (selfPhoto.person && Number(selfPhoto.person.nr) === Number(nr)) paintSelfPhotoCurrent();
+}
+
+spUi.camBtn?.addEventListener("click", () => spUi.camInput?.click());
+spUi.galBtn?.addEventListener("click", () => spUi.galInput?.click());
+spUi.camInput?.addEventListener("change", () => onSelfPhotoFile(spUi.camInput));
+spUi.galInput?.addEventListener("change", () => onSelfPhotoFile(spUi.galInput));
+spUi.cropNext?.addEventListener("click", () => showSelfPhotoPreview());
+spUi.cropOther?.addEventListener("click", () => showSelfPhotoStep("choose"));
+spUi.recrop?.addEventListener("click", () => { showSelfPhotoStep("crop"); requestAnimationFrame(() => drawCrop()); });
+spUi.ok?.addEventListener("click", () => acceptSelfPhoto());
+spUi.cancel?.addEventListener("click", () => { if (!selfPhoto.required) goHome(); });
+spUi.changeBtn?.addEventListener("click", () => {
+  if (!state.identity || isHostPerson(state.identity, state.config)) return;
+  openSelfPhoto({ required: false });
+});
+bindCropGestures();
+window.addEventListener("online", () => retryPendingPhoto({ force: true }));
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") retryPendingPhoto(); });
 
 bindAudioUnlock();
 tryStoredCode();
@@ -2934,71 +3900,86 @@ window.__hannafonTest = {
   localStream: () => state.localStream,
   facePoint(nr) {
     const p = personByNr(nr);
-    const f = faceStackPoint(p);
-    if (!f) return null;
-    const pt = stackToClient(f.x, f.y);
-    return pt ? { x: pt.x, y: pt.y, r: f.r * (currentView().s || 1), nr: p.nr, name: p.name } : null;
+    if (!p) return null;
+    const el =
+      ui.wallCanvas?.querySelector(`.wall-item[data-nr="${nr}"] .frame-outer`) ||
+      ui.wall?.querySelector(`.wall-item[data-nr="${nr}"]`);
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, r: Math.min(r.width, r.height) / 2, nr: p.nr, name: p.name };
   },
   ensureFaceVisible(nr) {
-    if (state.zoomed) return this.facePoint(nr);
-    const p = personByNr(nr);
-    const f = faceStackPoint(p);
-    if (!f || !state.layout) return null;
+    const el = ui.wall?.querySelector(`.wall-item[data-nr="${nr}"]`);
+    if (el && !state.zoomed) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const pt = this.facePoint(nr);
+    if (!pt) return null;
     const rect = ui.stage.getBoundingClientRect();
-    const margin = 36;
-    const pt0 = stackToClient(f.x, f.y);
-    let dx = 0;
-    let dy = 0;
-    if (pt0.x < rect.left + margin) dx = rect.left + margin - pt0.x;
-    if (pt0.x > rect.right - margin) dx = rect.right - margin - pt0.x;
-    if (pt0.y < rect.top + margin) dy = rect.top + margin - pt0.y;
-    if (pt0.y > rect.bottom - margin) dy = rect.bottom - margin - pt0.y;
-    if (dx || dy) {
-      state.nav.x += dx;
-      state.nav.y += dy;
-      state.navUser = true;
-      clampNav();
-      applyNavTransform();
-    }
-    const pt = stackToClient(f.x, f.y);
-    const on =
-      pt &&
-      pt.x >= rect.left &&
-      pt.x <= rect.right &&
-      pt.y >= rect.top &&
-      pt.y <= rect.bottom;
-    return pt ? { x: pt.x, y: pt.y, r: f.r * (currentView().s || 1), nr: p.nr, name: p.name, onScreen: !!on } : null;
+    const on = pt.x >= rect.left && pt.x <= rect.right && pt.y >= rect.top && pt.y <= rect.bottom;
+    return { ...pt, onScreen: !!on };
+  },
+  wallInfo() {
+    if (!ui.wall) return null;
+    const items = [...ui.wall.querySelectorAll(".wall-item")].map((el) => {
+      const r = el.getBoundingClientRect();
+      const pl = el.querySelector(".frame-plaque")?.getBoundingClientRect();
+      const art = el.querySelector(".frame-art");
+      return {
+        nr: Number(el.dataset.nr),
+        name: el.querySelector(".frame-plaque")?.textContent || "",
+        frame: el.dataset.frame,
+        mat: el.dataset.mat,
+        size: el.dataset.size,
+        selected: el.classList.contains("is-selected"),
+        hasPhoto: !!art?.classList.contains("has-photo"),
+        hasPlaceholder: !!art?.querySelector(".frame-placeholder svg"),
+        box: { x: r.x, y: r.y, w: r.width, h: r.height },
+        plaque: pl ? { x: pl.x, y: pl.y, w: pl.width, h: pl.height } : null,
+      };
+    });
+    const sp = ui.wallCanvas?.querySelector(".wall-item.is-focused .frame-outer")?.getBoundingClientRect();
+    return {
+      count: items.length,
+      scrollH: ui.wall.scrollHeight,
+      clientH: ui.wall.clientHeight,
+      scrollW: ui.wall.scrollWidth,
+      clientW: ui.wall.clientWidth,
+      focused: sp ? { x: sp.x, y: sp.y, w: sp.width, h: sp.height } : null,
+      zoom: state.wallZoom ? { ...state.wallZoom } : null,
+      items,
+    };
   },
   addressbookNrs: () => addressbookPeople().map((p) => p.nr),
   missed: () => missedPeople().map((m) => ({ from: m.from, count: m.count, last: m.last })),
   missedRaw: () => state.missed.slice(),
+  dismissBook: () => closeAddressbook(),
   injectMissed: (items) => onMissed({ items }),
   openMissed: () => openAddressbook("missed"),
   resyncMissed: () => { state.missed = []; saveMissedCache(); updateCornerButtons(); state.signaling.reconnect(); },
   missedWhen: (ts, now) => missedWhen(ts, now),
   clearMissedAll: () => { state.missed = []; saveMissedCache(); state.signaling.send({ type: "missed-clear", nr: 0 }); updateCornerButtons(); },
   pickAt(x, y) {
-    const p = pickPersonAt(x, y);
+    const hit = document.elementFromPoint(x, y)?.closest?.(".wall-item");
+    const p = hit ? personByNr(hit.dataset.nr) : null;
     return p ? { nr: p.nr, name: p.name } : null;
   },
   photoCoverage,
   photoExtendInfo,
-  layout: () => ({ ...state.layout, view: { ...currentView() }, nav: { ...state.nav } }),
-  pinchPan(dx, dy, factor) {
-    if (factor && factor !== 1) {
-      const rect = ui.stage.getBoundingClientRect();
-      zoomAtPoint(rect.left + rect.width / 2, rect.top + rect.height / 2, factor);
-    }
-    if (dx || dy) {
-      state.nav.x += dx || 0;
-      state.nav.y += dy || 0;
-      state.navUser = true;
-      clampNav();
-      applyNavTransform();
-    }
+  wallZoomInfo() {
+    const z = state.wallZoom;
+    if (!z || !ui.wallCanvas || !ui.stage) return null;
+    const item = ui.wallCanvas.querySelector(`.wall-item[data-nr="${z.nr}"]`);
+    const fr = item?.querySelector(".frame-outer")?.getBoundingClientRect();
+    const sr = ui.stage.getBoundingClientRect();
+    return {
+      ...z,
+      frame: fr ? { x: fr.left, y: fr.top, w: fr.width, h: fr.height, cx: fr.left + fr.width / 2, cy: fr.top + fr.height / 2 } : null,
+      stage: { w: sr.width, h: sr.height },
+    };
   },
+  layout: () => ({ ...state.layout, view: { tx: 0, ty: 0, s: 1 }, nav: { x: 0, y: 0, s: 1 } }),
+  pinchPan() {},
   resetNav() {
-    state.navUser = false;
+    if (ui.wall) ui.wall.scrollTop = 0;
     applyStageLayout();
   },
   applyLayout: () => applyStageLayout(),
@@ -3023,6 +4004,18 @@ window.__hannafonTest = {
   audioDebug,
   isRingAudible,
   pinchAllowed: () => pinchAllowed(),
+  registeredNrs: () => [...state.registeredNrs].sort((a, b) => a - b),
+  wallBuildCount: () => wallRebuilds,
+  setRegistered: (nrs, opts = {}) => { state.registeredPinned = !!opts.pin; if (Array.isArray(nrs)) setRegisteredNrs(nrs); },
+  refreshConfig: () => refreshConfigIfChanged({ force: true }),
+  photoState: () => ({
+    required: state.identity ? photoRequiredFor(state.identity.nr) : false,
+    screen: state.screen,
+    loadedKeys: Object.fromEntries([...state.loadedPersonPhotoKeys.entries()]),
+    sharpKey: state.loadedSharpKey,
+    versions: Object.fromEntries((state.config?.people || []).filter((p) => p.photoUrl).map((p) => [p.nr, p.photoVersion])),
+  }),
+  retryPendingPhoto: () => retryPendingPhoto({ force: true }),
   incomingState: () => ({
     screen: state.screen,
     pendingFrom: state.pendingFrom?.nr || null,
@@ -3049,7 +4042,7 @@ window.__hannafonTest = {
     state.signaling.wanted = true;
     state.signaling.reconnect();
   },
-  photoScale: () => ({ ...currentView(), navUser: !!state.navUser }),
+  photoScale: () => ({ scale: 1, dx: 0, dy: 0, navUser: false }),
   // V1.11 keep-alive setting
   keepAliveAllowed: () => isKeepAliveAllowed(),
   keepAlivePref: () => localStorage.getItem(STORAGE_KEEPALIVE),
@@ -3083,3 +4076,8 @@ window.__hannafonTest = {
     };
   },
 };
+
+// V2.0: any tap during a call counts as a user gesture -> retry remote playback.
+document.addEventListener("pointerup", () => {
+  if (state.inCallWith || state.group) tryPlayRemote();
+}, true);

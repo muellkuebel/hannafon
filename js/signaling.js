@@ -1,4 +1,4 @@
-import { apiOrigin, normalizeCode } from "./config.js";
+import { apiOrigin, credential, isHostSession } from "./config.js";
 
 // V1.12: liveness. Cloudflare closes a WebSocket after ~100 s without traffic,
 // and iOS (dimmed screen, Guided Access, Wi-Fi power save) can leave a socket
@@ -43,7 +43,7 @@ export class Signaling {
   }
 
   connect(code, personNr, deviceId) {
-    this.code = normalizeCode(code);
+    this.code = credential(code);
     this.personNr = personNr;
     this.deviceId = deviceId || "";
     this.wanted = true;
@@ -70,10 +70,12 @@ export class Signaling {
     }
     const base = apiOrigin().replace(/^http/, "ws");
     const u = new URL(`${base}/api/ws`);
-    u.searchParams.set("code", this.code);
+    const hostSession = isHostSession(this.code);
+    // Device secret travels in the subprotocol header, not in the URL.
+    if (!hostSession) u.searchParams.set("code", this.code);
     u.searchParams.set("person", String(this.personNr));
     if (this.deviceId) u.searchParams.set("device", this.deviceId);
-    const ws = new WebSocket(u);
+    const ws = hostSession ? new WebSocket(u, ["hannafon", this.code]) : new WebSocket(u);
     this.ws = ws;
     this.stats.opens++;
     ws.addEventListener("open", () => {
@@ -102,10 +104,14 @@ export class Signaling {
       const fn = this.handlers.get(data.type);
       if (fn) fn(data);
     });
-    ws.addEventListener("close", () => {
+    ws.addEventListener("close", (ev) => {
       if (this.ws !== ws || !this.wanted) return;
       this._stopHeartbeat();
       this.closes++;
+      if (this.onDisconnect) {
+        try { this.onDisconnect(ev?.code || 0); } catch { /* ignore */ }
+      }
+      if (!this.wanted || this.ws !== ws) return;
       const delay = Math.min(10000, 1500 * Math.pow(1.6, Math.max(0, this.closes - 1)));
       clearTimeout(this.reopenTimer);
       this.reopenTimer = setTimeout(() => this._open(), delay);
@@ -134,6 +140,12 @@ export class Signaling {
       this.stats.frozenReconnects++;
       this._open();
       return;
+    }
+    // Detect a changed family code even if the old socket survived a deploy.
+    // Every second heartbeat is enough; this is only a few bytes.
+    if (!isHostSession(this.code) && this.isOpen() && now - (this.lastAuthSync || 0) >= 50000) {
+      this.lastAuthSync = now;
+      this._raw(JSON.stringify({ type: "sync-auth" }));
     }
     this.ping();
   }

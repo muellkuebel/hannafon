@@ -1,4 +1,4 @@
-export const VERSION = "V1.12";
+export const VERSION = "V2.0";
 export const STORAGE_CODE = "hannafon-family-code";
 export const STORAGE_IDENTITY = "hannafon-identity";
 export const MEDIA_CACHE = "hannafon-media-v1.01";
@@ -17,6 +17,22 @@ export function normalizeCode(code) {
   return String(code || "")
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, "");
+}
+
+export const STORAGE_HOST_SECRET = "hannafon-host-device-secret";
+export const STORAGE_CODE_RENEWAL = "hannafon-code-renewal";
+
+// Hanna's device-bound session after a family-code change. It is not a family code.
+export function isHostSession(value) {
+  return typeof value === "string" && /^hfhost-[0-9a-f]+\.[0-9a-f]{64}$/.test(value);
+}
+
+export function credential(value) {
+  return isHostSession(value) ? value : normalizeCode(value);
+}
+
+export function authHeader(value) {
+  return isHostSession(value) ? { Authorization: `Bearer ${value}` } : { "X-Family-Code": normalizeCode(value) };
 }
 
 export function isHostPerson(person, config) {

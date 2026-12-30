@@ -20,6 +20,17 @@
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#000000">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000">
   <title>Hannafon</title>
+  <script>
+    // Lets a newly activated service worker distinguish this app from older
+    // cached versions that cannot handle a renewed family code.
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.addEventListener("message", function (e) {
+        if (e.data && e.data.type === "hannafon-client-check" && e.ports && e.ports[0]) {
+          e.ports[0].postMessage("v2-auth");
+        }
+      });
+    }
+  </script>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png">
   <link rel="icon" type="image/png" sizes="16x16" href="./icons/favicon-16.png">
@@ -42,29 +53,163 @@
       <button type="button" id="wordmark" class="wordmark" aria-hidden="true" tabindex="-1"></button>
     </header>
 
+    <!-- V2.0 Onboarding Step 1: platform choice (skipped when already standalone PWA) -->
+    <section id="screen-onboard-device" class="screen screen-onboard hidden" hidden>
+      <div class="panel onboard-panel">
+        <p class="onboard-kicker">Willkommen bei Hannafon</p>
+        <h1>Welches Handy nutzt du?</h1>
+        <p class="lede">Wir zeigen dir kurz, wie du Hannafon als App auf deinem Handy speicherst.</p>
+        <div class="onboard-choices">
+          <button type="button" id="btn-choose-iphone" class="onboard-choice">
+            <span class="choice-icon" aria-hidden="true">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M16.365 1.43c0 1.14-.493 2.27-1.177 3.08-.744.9-1.99 1.57-2.987 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.572-2.27 1.206-2.98.804-.94 2.142-1.64 3.248-1.68.03.13.05.28.05.43zm4.565 15.71c-.03.07-.463 1.58-1.518 3.12-.945 1.34-1.94 2.71-3.43 2.71-1.517 0-1.9-.88-3.63-.88-1.698 0-2.302.91-3.67.91-1.377 0-2.332-1.26-3.428-2.8-1.287-1.82-2.323-4.63-2.323-7.28 0-4.28 2.797-6.55 5.552-6.55 1.448 0 2.675.95 3.6.95.865 0 2.222-1.01 3.902-1.01.613 0 2.886.06 4.374 2.19-.13.09-2.383 1.37-2.383 4.19 0 3.26 2.854 4.42 2.955 4.45z"/></svg>
+            </span>
+            <span class="choice-text">
+              <strong>iPhone</strong>
+              <small>oder iPad (Safari)</small>
+            </span>
+          </button>
+          <button type="button" id="btn-choose-android" class="onboard-choice">
+            <span class="choice-icon" aria-hidden="true">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M17.6 9.48l1.84-3.18a.48.48 0 0 0-.17-.65.48.48 0 0 0-.65.17l-1.86 3.22a11.45 11.45 0 0 0-9.52 0L5.38 5.82a.48.48 0 0 0-.65-.17.48.48 0 0 0-.17.65L6.4 9.48A10.79 10.79 0 0 0 1 18h22a10.79 10.79 0 0 0-5.4-8.52zM7 15.25a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5zm10 0a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5z"/></svg>
+            </span>
+            <span class="choice-text">
+              <strong>Android</strong>
+              <small>Samsung, Pixel, … (Chrome)</small>
+            </span>
+          </button>
+        </div>
+        <button type="button" id="btn-skip-onboard" class="link-btn onboard-skip">Schon installiert? Direkt zum Familiencode</button>
+      </div>
+    </section>
+
+    <!-- V2.0 Onboarding Step 2: step-by-step installation guide -->
+    <section id="screen-onboard-guide" class="screen screen-onboard hidden" hidden>
+      <div class="panel onboard-panel onboard-guide-panel">
+        <p id="guide-kicker" class="onboard-kicker">So installierst du Hannafon</p>
+        <h1 id="guide-title">Auf dem iPhone</h1>
+        <ol id="guide-steps" class="guide-steps"></ol>
+        <button type="button" id="btn-pwa-install" class="pill pill-amber hidden" hidden>Jetzt direkt installieren</button>
+        <div class="onboard-actions">
+          <button type="button" id="btn-guide-continue" class="pill pill-green">Weiter zum Familiencode</button>
+          <button type="button" id="btn-guide-back" class="link-btn">← Zurück zur Geräteauswahl</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- V2.0 Onboarding Step 3: family code -->
     <section id="screen-code" class="screen hidden" hidden>
       <div class="panel">
         <h1>Familien-Code</h1>
-        <p class="lede">Bitte den Code eingeben, den du von der Familie bekommen hast.</p>
+        <p id="code-lede" class="lede" aria-live="polite">Bitte den Code eingeben, den du von der Familie bekommen hast.</p>
         <form id="code-form" autocomplete="one-time-code">
-          <input id="code-input" name="code" type="text" inputmode="text" autocapitalize="characters"
+          <input id="code-input" name="code" type="text" inputmode="text" autocapitalize="characters" aria-describedby="code-lede"
                  autocomplete="off" spellcheck="false" maxlength="20" placeholder="XXXX-XXXX" required>
           <p id="code-error" class="error" hidden></p>
           <button type="submit" class="pill pill-green">Weiter</button>
         </form>
+        <button type="button" id="btn-code-back-guide" class="link-btn onboard-back-guide hidden" hidden>← Zur Installations-Anleitung</button>
+      </div>
+    </section>
+
+    <!-- V2.0 Onboarding Step 4: "Wer bist du?" photo + name list -->
+    <section id="screen-setup-list" class="screen screen-setup-list hidden" hidden aria-label="Wer bist du?">
+      <div class="setup-list-head">
+        <h1>Wer bist du?</h1>
+        <p class="lede">Tippe auf dein Foto und deinen Namen.</p>
+      </div>
+      <ul id="setup-people-list" class="setup-people-list"></ul>
+    </section>
+
+    <div id="setup-confirm-sheet" class="sheet hidden" hidden role="dialog" aria-modal="true" aria-labelledby="setup-confirm-title">
+      <div class="sheet-card setup-confirm-card">
+        <div id="setup-confirm-avatar" class="ab-avatar setup-confirm-avatar"><span class="ab-letter"></span></div>
+        <h2 id="setup-confirm-title">Bist du …?</h2>
+        <p class="lede">Damit weiß Hannafon, wer dieses Gerät nutzt.</p>
+        <div class="sheet-actions">
+          <button type="button" id="btn-setup-confirm-yes" class="pill pill-green">Ja, das bin ich</button>
+          <button type="button" id="btn-setup-confirm-no" class="pill pill-muted">Abbrechen</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- V2.0 self photo: mandatory step after "Wer bist du?" (guests only) and
+         later via "Mein Foto ändern" in the guest settings. -->
+    <section id="screen-selfphoto" class="screen screen-onboard screen-selfphoto hidden" hidden aria-label="Dein Foto für Hannas Wand">
+      <div class="panel onboard-panel selfphoto-panel">
+        <div id="selfphoto-choose" class="selfphoto-step">
+          <p class="onboard-kicker" id="selfphoto-kicker">Schritt 5 · Dein Foto</p>
+          <h1>Dein Foto für Hannas Wand</h1>
+          <p class="lede">Damit Hanna dich auf ihrer Bilderwand gleich erkennt. Das Foto ist sofort für Hanna sichtbar.</p>
+          <div class="selfphoto-frame-preview" aria-hidden="true">
+            <div id="selfphoto-current" class="selfphoto-oval selfphoto-empty"><span class="selfphoto-empty-icon">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h1.6l1.2-2h5.4l1.2 2h1.6A2.5 2.5 0 0 1 20 8.5v8A2.5 2.5 0 0 1 17.5 19h-11A2.5 2.5 0 0 1 4 16.5z"/><circle cx="12" cy="12.5" r="3.4"/></svg>
+            </span></div>
+          </div>
+          <div class="selfphoto-actions">
+            <button type="button" id="btn-photo-camera" class="pill pill-green">
+              <svg class="icon-cam" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M9 3.5 7.7 5.5H5A2.5 2.5 0 0 0 2.5 8v9A2.5 2.5 0 0 0 5 19.5h14a2.5 2.5 0 0 0 2.5-2.5V8A2.5 2.5 0 0 0 19 5.5h-2.7L15 3.5H9Zm3 5a4.25 4.25 0 1 1 0 8.5 4.25 4.25 0 0 1 0-8.5Z"/></svg>
+              <span>Foto machen</span>
+            </button>
+            <button type="button" id="btn-photo-gallery" class="pill pill-cream">
+              <svg class="icon-cam" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm0 12.5 4.2-4.6 3 3.2 2.6-2.8L19 16.5V6H5v10.5ZM8.5 9.8a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2Z"/></svg>
+              <span>Foto auswählen</span>
+            </button>
+          </div>
+          <p id="selfphoto-error" class="error hidden" hidden></p>
+          <p class="selfphoto-required-note" id="selfphoto-required-note">Ohne Foto geht es nicht weiter.</p>
+          <button type="button" id="btn-selfphoto-cancel" class="link-btn hidden" hidden>Abbrechen</button>
+          <input type="file" id="input-photo-camera" accept="image/*" capture="user" hidden>
+          <input type="file" id="input-photo-gallery" accept="image/*" hidden>
+        </div>
+
+        <div id="selfphoto-crop" class="selfphoto-step hidden" hidden>
+          <p class="onboard-kicker">Zuschneiden</p>
+          <h1>Gesicht mittig platzieren</h1>
+          <p class="lede">Verschiebe das Foto mit dem Finger und zoome mit zwei Fingern oder dem Regler.</p>
+          <div id="crop-stage" class="crop-stage">
+            <canvas id="crop-canvas" class="crop-canvas"></canvas>
+            <div class="crop-oval-guide" aria-hidden="true"></div>
+          </div>
+          <label class="crop-zoom-row">
+            <span aria-hidden="true">−</span>
+            <input type="range" id="crop-zoom" min="1" max="4" step="0.01" value="1" aria-label="Zoom">
+            <span aria-hidden="true">+</span>
+          </label>
+          <div class="selfphoto-actions">
+            <button type="button" id="btn-crop-next" class="pill pill-green">Weiter zur Vorschau</button>
+            <button type="button" id="btn-crop-other" class="link-btn">Anderes Foto wählen</button>
+          </div>
+        </div>
+
+        <div id="selfphoto-preview" class="selfphoto-step hidden" hidden>
+          <p class="onboard-kicker">Vorschau</p>
+          <h1>So sieht Hanna dich</h1>
+          <div class="selfphoto-preview-row">
+            <figure class="selfphoto-preview-fig">
+              <div class="selfphoto-mini-frame"><img id="selfphoto-preview-oval" class="selfphoto-oval-img" alt="Vorschau ovaler Rahmen"></div>
+              <figcaption>Ovaler Rahmen</figcaption>
+            </figure>
+            <figure class="selfphoto-preview-fig">
+              <div class="selfphoto-mini-frame is-rect"><img id="selfphoto-preview-rect" alt="Vorschau Rahmen"></div>
+              <figcaption>Bilderrahmen</figcaption>
+            </figure>
+          </div>
+          <div class="selfphoto-actions">
+            <button type="button" id="btn-photo-ok" class="pill pill-green">Passt so</button>
+            <button type="button" id="btn-photo-recrop" class="pill pill-cream">Nochmal zuschneiden</button>
+          </div>
+        </div>
       </div>
     </section>
 
     <section id="screen-photo" class="screen hidden" hidden>
-      <div id="photo-stage" class="photo-stage">
-        <img id="photo-blur-fill" alt="">
-        <div id="photo-stack" class="photo-stack">
-          <!-- V1.06: mirrored blurred copies around the photo, only visible while
-               zoomed, so an edge face can be centred without an empty bar. -->
-          <div id="photo-extend" class="photo-extend" aria-hidden="true"></div>
-          <img id="photo-blur" class="photo-layer" alt="">
-          <img id="photo-sharp" class="photo-layer" alt="Familienfoto">
-          <div id="hit-layer" class="hit-layer"></div>
+      <div id="photo-stage" class="photo-stage wall-stage">
+        <!-- V2.0: museum gallery wall; #photo-sharp stays as the hidden code-gated
+             source image for the framed portraits and Adressbuch avatars. -->
+        <img id="photo-sharp" class="photo-source" alt="" hidden>
+        <div id="gallery-wall" class="gallery-wall" role="region" aria-label="Familienwand">
+          <div id="gallery-canvas" class="gallery-canvas"></div>
         </div>
       </div>
       <div id="greeting" class="greeting">
@@ -109,10 +254,10 @@
         <span>Verpasste Anrufe</span>
         <span id="missed-badge" class="missed-badge hidden" hidden aria-hidden="true"></span>
       </button>
-      <button type="button" id="btn-back-photo" class="pill pill-cream corner-pill corner-pill-right hidden" hidden aria-label="Zum Foto">
+      <button type="button" id="btn-back-photo" class="pill pill-cream corner-pill corner-pill-right hidden" hidden aria-label="Zur Wand">
         <!-- Drei angedeutete Köpfe (eigenes Icon, siehe icons/family-heads.svg) -->
         <svg class="icon-heads" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 24" fill="currentColor" aria-hidden="true"><g opacity="0.8"><circle cx="5.4" cy="8.4" r="2.9"/><path d="M0.8 20.2v-0.9a4.6 5.6 0 0 1 9.2 0v0.9Z"/><circle cx="24.6" cy="8.4" r="2.9"/><path d="M20 20.2v-0.9a4.6 5.6 0 0 1 9.2 0v0.9Z"/></g><g class="heads-front" stroke="#F6EFE3" stroke-width="1.6" stroke-linejoin="round" paint-order="stroke"><circle cx="15" cy="7.4" r="3.3"/><path d="M9.6 21v-1a5.4 7 0 0 1 10.8 0v1Z"/></g></svg>
-        <span class="back-label">Zum Foto</span>
+        <span class="back-label">Zur Wand</span>
       </button>
     </section>
 
@@ -124,7 +269,7 @@
       <p id="ab-empty" class="ab-empty hidden" hidden>Keine verpassten Anrufe</p>
       <button type="button" id="btn-ab-close" class="pill pill-cream corner-pill corner-pill-right ab-close">
         <svg class="icon-heads" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 24" fill="currentColor" aria-hidden="true"><g opacity="0.8"><circle cx="5.4" cy="8.4" r="2.9"/><path d="M0.8 20.2v-0.9a4.6 5.6 0 0 1 9.2 0v0.9Z"/><circle cx="24.6" cy="8.4" r="2.9"/><path d="M20 20.2v-0.9a4.6 5.6 0 0 1 9.2 0v0.9Z"/></g><g class="heads-front" stroke="#F6EFE3" stroke-width="1.6" stroke-linejoin="round" paint-order="stroke"><circle cx="15" cy="7.4" r="3.3"/><path d="M9.6 21v-1a5.4 7 0 0 1 10.8 0v1Z"/></g></svg>
-        <span>Zum Foto</span>
+        <span>Zur Wand</span>
       </button>
       <template id="ab-row-tpl">
         <li class="ab-row">
@@ -197,10 +342,10 @@
     </section>
 
     <section id="screen-call" class="screen hidden" hidden>
-      <video id="remote-video" autoplay playsinline></video>
+      <video id="remote-video" autoplay playsinline webkit-playsinline></video>
       <!-- V1.09: group call tiles (one per person, contain, black letterbox). -->
       <div id="call-grid" class="call-grid hidden" hidden></div>
-      <video id="local-video" autoplay playsinline muted></video>
+      <video id="local-video" autoplay playsinline webkit-playsinline muted></video>
       <p id="call-status" class="call-status"></p>
       <button type="button" id="btn-hangup" class="pill pill-red pill-hangup">
         <span>Auflegen</span>
@@ -222,12 +367,13 @@
         <span class="ring-switch" aria-hidden="true"><span class="ring-knob"></span></span>
       </button>
       <p id="ring-sheet-copy" class="ring-sheet-copy"></p>
+      <button type="button" id="btn-change-photo" class="pill pill-cream ring-sheet-photo">Mein Foto ändern</button>
       <button type="button" id="btn-ring-sheet-close" class="pill pill-green ring-sheet-done">Fertig</button>
     </div>
     <div id="taken-toast" class="taken-toast hidden" hidden>Anderswo angenommen</div>
 
     <div id="reset-sheet" class="reset-sheet hidden" hidden>
-      <p class="version">Hannafon V1.12</p>
+      <p class="version">Hannafon V2.0</p>
       <button type="button" id="btn-reset" class="pill pill-ink">Alles zurücksetzen</button>
       <button type="button" id="btn-reset-cancel" class="btn-text">Abbrechen</button>
     </div>

@@ -1,5 +1,5 @@
-const VERSION = "V1.12";
-const CACHE = "hannafon-v1.12";
+const VERSION = "V2.0";
+const CACHE = "hannafon-v2.0";
 const SHELL = [
   "./",
   "./index.html",
@@ -11,6 +11,7 @@ const SHELL = [
   "./js/signaling.js",
   "./js/webrtc.js",
   "./js/audio.js",
+  "./js/photo.js",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
   "./icons/icon-maskable-512.png",
@@ -19,6 +20,7 @@ const SHELL = [
   "./icons/favicon.ico",
   "./icons/family-heads.svg",
   "./sounds/ringtone.m4a",
+  "./sounds/ringtone-hanna.m4a",
   "./sounds/keepalive.m4a",
   "./fonts/Fraunces-Variable.ttf",
   "./fonts/Fraunces-Italic-Variable.ttf",
@@ -35,8 +37,10 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
       const keys = await caches.keys();
+      const upgraded = keys.some((k) => k.startsWith("hannafon-") && k !== CACHE && !k.startsWith("hannafon-media-"));
       await Promise.all(keys.filter((k) => k !== CACHE && !k.startsWith("hannafon-media-")).map((k) => caches.delete(k)));
       await self.clients.claim();
+      if (upgraded) await reloadLegacyClients();
     })()
   );
 });
@@ -100,3 +104,40 @@ self.addEventListener("notificationclick", (event) => {
     })()
   );
 });
+
+// Older cached apps (cache-first) do not reload themselves after an update.
+// Reload only those clients, so Hanna's iPad switches to V2.0 without a tap.
+function supportsRotation(client, timeoutMs) {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    const timer = setTimeout(() => {
+      channel.port1.close();
+      resolve(false);
+    }, timeoutMs);
+    channel.port1.onmessage = (ev) => {
+      clearTimeout(timer);
+      channel.port1.close();
+      resolve(ev.data === "v2-auth");
+    };
+    try {
+      client.postMessage({ type: "hannafon-client-check" }, [channel.port2]);
+    } catch {
+      clearTimeout(timer);
+      resolve(false);
+    }
+  });
+}
+
+async function reloadLegacyClients() {
+  try {
+    const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    await Promise.all(windows.map(async (client) => {
+      if (await supportsRotation(client, 1200)) return;
+      if (await supportsRotation(client, 1200)) return;
+      try {
+        // Navigation may wait for activation to finish, so don't await it here.
+        if (typeof client.navigate === "function") Promise.resolve(client.navigate(client.url)).catch(() => {});
+      } catch { /* client closed or navigation unavailable */ }
+    }));
+  } catch { /* ignore */ }
+}

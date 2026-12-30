@@ -1,7 +1,19 @@
-import { apiOrigin, MEDIA_CACHE, normalizeCode } from "./config.js";
+import { apiOrigin, MEDIA_CACHE, STORAGE_DEVICE, STORAGE_HOST_SECRET, normalizeCode, authHeader, credential, isHostSession } from "./config.js";
+
+// Notify the app when an active credential is rejected (e.g. family code changed).
+let unauthorizedHandler = null;
+export function onUnauthorized(fn) {
+  unauthorizedHandler = fn;
+}
+
+async function apiFetch(code, url, options) {
+  const res = await fetch(url, options);
+  if (res.status === 401 && unauthorizedHandler) unauthorizedHandler(credential(code));
+  return res;
+}
 
 export function codeHeaders(code, json = true) {
-  const headers = { "X-Family-Code": normalizeCode(code) };
+  const headers = { ...authHeader(code) };
   if (json) headers["Content-Type"] = "application/json";
   return headers;
 }
@@ -13,29 +25,39 @@ export async function auth(code) {
     body: JSON.stringify({ code: normalizeCode(code) }),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.ok) throw new Error(data.error || "ungültiger Code");
+  if (!res.ok || !data.ok) {
+    const err = new Error(data.error || "ungültiger Code");
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 
 export async function loadConfig(code) {
-  const res = await fetch(`${apiOrigin()}/api/config`, { headers: codeHeaders(code, false) });
+  const res = await apiFetch(code, `${apiOrigin()}/api/config`, { headers: codeHeaders(code, false), cache: "no-store" });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.ok) throw new Error(data.error || "keine Verbindung");
+  if (!res.ok || !data.ok) {
+    const err = new Error(data.error || "keine Verbindung");
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 
 const objectUrls = new Map();
 
-export async function mediaUrl(code, path) {
-  if (objectUrls.has(path)) return objectUrls.get(path);
+export async function mediaUrl(code, path, { bust = false } = {}) {
+  if (!bust && objectUrls.has(path)) return objectUrls.get(path);
   const cache = await caches.open(MEDIA_CACHE);
   const key = new Request(`${apiOrigin()}/api/media/${path}`);
-  let res = await cache.match(key);
+  let res = bust ? null : await cache.match(key);
   if (!res) {
-    res = await fetch(key, { headers: { "X-Family-Code": normalizeCode(code) } });
+    res = await apiFetch(code, key, { headers: authHeader(code), cache: bust ? "no-store" : "default" });
     if (!res.ok) throw new Error("Bild fehlt");
     await cache.put(key, res.clone());
   }
+  const prev = objectUrls.get(path);
+  if (prev) URL.revokeObjectURL(prev);
   const url = URL.createObjectURL(await res.blob());
   objectUrls.set(path, url);
   return url;
@@ -52,7 +74,7 @@ export async function clearMediaCache() {
 }
 
 export async function postSubscribe(code, personNr, subscription, deviceId) {
-  const res = await fetch(`${apiOrigin()}/api/subscribe`, {
+  const res = await apiFetch(code, `${apiOrigin()}/api/subscribe`, {
     method: "POST",
     headers: codeHeaders(code),
     body: JSON.stringify({ personNr, subscription, deviceId }),
@@ -78,7 +100,7 @@ export function urlBase64ToUint8Array(base64String) {
 }
 
 export async function postPushTest(code, { deviceId, personNr } = {}) {
-  const res = await fetch(`${apiOrigin()}/api/push-test`, {
+  const res = await apiFetch(code, `${apiOrigin()}/api/push-test`, {
     method: "POST",
     headers: codeHeaders(code),
     body: JSON.stringify({ deviceId, personNr }),
@@ -88,6 +110,104 @@ export async function postPushTest(code, { deviceId, personNr } = {}) {
 }
 
 export async function getPushStatus(code) {
-  const res = await fetch(`${apiOrigin()}/api/push-status`, { headers: codeHeaders(code, false) });
+  const res = await apiFetch(code, `${apiOrigin()}/api/push-status`, { headers: codeHeaders(code, false) });
   return res.json().catch(() => ({ ok: false }));
+}
+
+// ---- V2.0: Hanna's device-bound session -----------------------------------
+function hex(bytes) {
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function readHostSecret() {
+  try {
+    const v = JSON.parse(localStorage.getItem(STORAGE_HOST_SECRET) || "null");
+    const deviceId = localStorage.getItem(STORAGE_DEVICE) || "";
+    if (v && v.deviceId === deviceId && /^[0-9a-f]{64}$/.test(v.secret || "")) return v;
+  } catch { /* ignore broken entry */ }
+  return null;
+}
+
+function saveHostSecret(v) {
+  localStorage.setItem(STORAGE_HOST_SECRET, JSON.stringify(v));
+}
+
+function ensureHostSecret(deviceId) {
+  const existing = readHostSecret();
+  if (existing && existing.deviceId === deviceId) return existing;
+  const v = { deviceId, secret: hex(crypto.getRandomValues(new Uint8Array(32))), confirmed: false };
+  saveHostSecret(v);
+  return v;
+}
+
+export async function enrollHostDevice(code, deviceId, { replace = false } = {}) {
+  if (!code || !deviceId || isHostSession(code)) return isHostSession(code);
+  const current = readHostSecret();
+  if (current?.confirmed && !replace) return true;
+  const v = ensureHostSecret(deviceId);
+  const res = await apiFetch(code, `${apiOrigin()}/api/host/enroll`, {
+    method: "POST",
+    headers: codeHeaders(code),
+    body: JSON.stringify({ deviceId, secret: v.secret, replace }),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const err = new Error("host enrollment failed");
+    err.status = res.status;
+    throw err;
+  }
+  saveHostSecret({ ...v, confirmed: true });
+  return true;
+}
+
+export async function recoverHostSession() {
+  const deviceId = localStorage.getItem(STORAGE_DEVICE) || "";
+  if (!deviceId) {
+    const err = new Error("Code erforderlich");
+    err.status = 401;
+    throw err;
+  }
+  const v = ensureHostSecret(deviceId);
+  let pushProof = "";
+  if (!v.confirmed) {
+    try {
+      const reg = await navigator.serviceWorker?.getRegistration();
+      const sub = await reg?.pushManager?.getSubscription();
+      const key = sub?.toJSON()?.keys?.auth;
+      if (key) {
+        pushProof = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("hannafon-legacy-push:" + key)));
+      }
+    } catch { /* no push subscription available */ }
+  }
+  const res = await fetch(`${apiOrigin()}/api/host/session`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      deviceId,
+      secret: v.secret,
+      legacySecret: v.confirmed ? undefined : v.secret,
+      pushProof: pushProof || undefined,
+    }),
+    cache: "no-store",
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok || !isHostSession(data.session)) {
+    const err = new Error(data.error || "Code erforderlich");
+    err.status = res.status;
+    throw err;
+  }
+  saveHostSecret({ ...v, confirmed: true });
+  return data.session;
+}
+
+export async function checkAuth(code) {
+  const res = await apiFetch(code, `${apiOrigin()}/api/auth-check`, {
+    headers: codeHeaders(code, false),
+    cache: "no-store",
+  });
+  return res.ok;
+}
+
+export function reportUnauthorized(code) {
+  if (unauthorizedHandler) unauthorizedHandler(code);
 }
