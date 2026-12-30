@@ -2,7 +2,7 @@ import { HannafonRoom } from "./room.js";
 import { HOST_NR, parseHostSession } from "./host-auth.js";
 export { HannafonRoom };
 
-const VERSION = "V2.0";
+const VERSION = "V2.0.1";
 
 function normalizeCode(code) {
   return String(code || "")
@@ -186,7 +186,11 @@ async function configPayload(env) {
     /* ignore */
   }
   const byNr = new Map(photos.map((ph) => [Number(ph.nr), ph]));
-  const people = (Array.isArray(data.people) ? data.people : []).map((p) => {
+  const people = (Array.isArray(data.people) ? data.people : []).map((original) => {
+    const isHost = Number(original.nr) === Number(data.hostNr) && Number(original.nr) === 10;
+    // V2.0.1: only Hanna retains a supplied portrait. Everyone else uses a
+    // self-uploaded portrait or a monogram. Never alter Durable Object uploads.
+    const p = isHost ? original : { ...original, cx: null, cy: null, r: null, hasPhoto: false, mask: null };
     const ph = byNr.get(Number(p.nr));
     if (!ph || Number(p.nr) === Number(data.hostNr)) return p;
     const ext = ph.mime === "image/jpeg" ? "jpg" : "webp";
@@ -360,6 +364,11 @@ export default {
         // Never serve people.json as a raw media file via a guessable listing —
         // config goes through /api/config. Still allow explicit names/masks.
         if (!key || key.endsWith("people.json")) {
+          return new Response("not found", { status: 404, headers });
+        }
+        // Retired family images must never be served again, even if an old
+        // private-media copy is present.
+        if (!["hanna.webp", "hanna.jpg", "masks/10.webp"].includes(key)) {
           return new Response("not found", { status: 404, headers });
         }
         const asset = await getAsset(env, key);

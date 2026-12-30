@@ -66,9 +66,10 @@ async function gotoApp(page) {
 }
 
 async function submitCode(page) {
-  const skip = page.locator("#btn-skip-onboard");
-  if (await skip.isVisible({ timeout: 2000 }).catch(() => false)) {
-    await skip.click();
+  const deviceChoice = page.locator("#screen-onboard-device");
+  if (await deviceChoice.isVisible({ timeout: 2000 }).catch(() => false)) {
+    await page.locator("#btn-choose-iphone").click();
+    await page.locator("#btn-guide-continue").click();
   }
   const input = page.locator("#code-input");
   if (await input.isVisible({ timeout: 4000 }).catch(() => false)) {
@@ -205,6 +206,12 @@ function loadPeople() {
   return JSON.parse(fs.readFileSync(file, "utf8")).people;
 }
 
+async function currentPeople() {
+  const res = await fetch("http://127.0.0.1:8787/api/config", { headers: { "X-Family-Code": familyCode } });
+  if (!res.ok) throw new Error("could not read test config");
+  return (await res.json()).people;
+}
+
 function slug(name) {
   return String(name)
     .toLowerCase()
@@ -273,7 +280,7 @@ async function assertFaceCenters(page, label) {
     await page.locator(`.setup-person-btn[data-nr="${nr}"]`).click();
     await page.locator("#setup-confirm-sheet").waitFor({ state: "visible", timeout: 4000 });
     const t = (await page.locator("#setup-confirm-title").innerText()).trim();
-    if (t !== `Bist du ${p.name}?`) throw new Error(`${label}: confirm title "${t}"`);
+    if (t !== `Bist du ${Number(p.nr) === 10 ? "Oma Hanna" : p.name}?`) throw new Error(`${label}: confirm title "${t}"`);
     await page.locator("#btn-setup-confirm-no").click();
   }
 }
@@ -695,7 +702,9 @@ async function assertZoomCentered(page, p, tag, logArr) {
   }, p.nr);
   const cx = info.left + info.w / 2;
   const f = info.z?.frame;
-  const expectPhoto = p.hasPhoto !== false;
+  const livePeople = await currentPeople();
+  const livePerson = livePeople.find((x) => Number(x.nr) === Number(p.nr));
+  const expectPhoto = !!(livePerson && (livePerson.selfPhoto || (Number(p.nr) === 10 && livePerson.hasPhoto !== false)));
   if (!f || Number(info.z?.nr) !== Number(p.nr) || !(info.z?.scale > 1.2)) {
     throw new Error(`${tag}: #${p.nr} wall zoom missing/not scaled ${JSON.stringify(info)}`);
   }
@@ -1110,6 +1119,11 @@ async function run() {
     // varied styles/mats/sizes, visible nameplates, no overlaps, no scroll on 1180x820,
     // true smooth wall zoom on middle, corner, and Elly frames + scrolled portrait zoom.
     {
+      const wallConfig = await currentPeople();
+      await hanna.waitForFunction((nrs) => {
+        const items = window.__hannafonTest.wallInfo().items;
+        return nrs.every((nr) => items.find((it) => Number(it.nr) === Number(nr))?.hasPhoto);
+      }, wallConfig.filter((p) => p.selfPhoto && p.nr !== 10 && p.callable && p.tappable !== false).map((p) => p.nr), { timeout: 10000 }).catch(() => {});
       const wi = await hanna.evaluate(() => window.__hannafonTest.wallInfo());
       if (!wi || wi.count !== 21) throw new Error("expected 21 callable frames on host wall, got " + wi?.count);
       const nrs = new Set(wi.items.map((i) => i.nr));
@@ -1127,12 +1141,11 @@ async function run() {
         throw new Error(`1180x820 gallery wall should fit without scrolling (${wi.scrollH} > ${wi.clientH})`);
       }
       for (const it of wi.items) {
-        if (it.nr === 24) {
-          if (it.hasPhoto || !it.hasPlaceholder || it.name !== "Elly") {
-            throw new Error(`Elly (#24) must render placeholder + nameplate: ${JSON.stringify(it)}`);
-          }
-        } else if (!it.hasPhoto) {
-          throw new Error(`frame #${it.nr} missing portrait`);
+        const person = wallConfig.find((p) => Number(p.nr) === Number(it.nr));
+        if (person?.selfPhoto) {
+          if (!it.hasPhoto) throw new Error(`frame #${it.nr} missing self-uploaded portrait`);
+        } else if (it.hasPhoto || !it.hasPlaceholder) {
+          throw new Error(`frame #${it.nr} must render monogram: ${JSON.stringify(it)}`);
         }
         if (!it.name || !it.plaque || it.plaque.h < 14) throw new Error(`frame #${it.nr} missing nameplate`);
       }
@@ -2740,7 +2753,7 @@ async function run() {
       await H.waitForTimeout(800);
       const first = mediaReqs.filter((u) => u.includes("/api/media/person/24."));
       if (first.length !== 1) throw new Error("Hanna should fetch Elly's photo exactly once, got " + first.length);
-      if (mediaReqs.some((u) => u.includes("family.webp"))) throw new Error("family.webp must not be re-fetched on photo update");
+      if (mediaReqs.some((u) => u.includes("family.webp") || u.includes("hanna.webp"))) throw new Error("family.webp must not be re-fetched on photo update");
       const cfg1 = await fetch(`${API}/api/config`, { headers: codeHeader }).then((r) => r.json());
       const ellyCfg = cfg1.people.find((p) => p.nr === 24);
       if (!ellyCfg.photoUrl || !ellyCfg.photoVersion || ellyCfg.hasPhoto !== true) throw new Error("config missing Elly photo " + JSON.stringify({ u: ellyCfg.photoUrl, v: ellyCfg.photoVersion }));
@@ -2831,6 +2844,11 @@ async function run() {
       for (const [pg, ctx] of [[E, eCtx], [M, mCtx], [H, hCtx]]) { await pg.close(); await ctx.close(); }
     }
 
+    {
+      const { runV201Tests } = await import("./v201.mjs");
+      results.push(await runV201Tests({ browser, familyCode, syntheticPortraitFile }));
+    }
+
     // V2.0: TURN — /api/config of the dev worker (no TURN secrets locally) lists STUN only;
     // dummy-secret variants run in tests/turn.mjs on a separate local worker.
     {
@@ -2850,8 +2868,8 @@ async function run() {
 
     // Structural push endpoint (no delivery assertion locally)
     const health = await fetch(HEALTH).then((r) => r.json());
-    if (!health.ok || health.version !== "V2.0") throw new Error("health/version");
-    results.push("worker health V2.0");
+    if (!health.ok || health.version !== "V2.0.1") throw new Error("health/version");
+    results.push("worker health V2.0.1");
 
     console.log("E2E OK:", results.join(", "));
     console.log("screenshots:", fs.readdirSync(shots).join(", "));

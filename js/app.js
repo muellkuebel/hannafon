@@ -20,6 +20,7 @@ import {
   loadConfig,
   mediaUrl,
   clearMediaCache,
+  purgeLegacyMedia,
   revokeMedia,
   postSubscribe,
   postUnsubscribe,
@@ -246,6 +247,7 @@ function showScreen(name) {
   if (name !== "standby") show(ui.ringSheet, false);
   updateCornerButtons();
   state.screen = name;
+  syncInstallHandoff(name);
   requestEdgeColors();
 }
 
@@ -302,7 +304,9 @@ function paintAvatar(el, person) {
   if (letter) letter.textContent = initial;
   const tint = AVATAR_TINTS[Number(person.nr) % AVATAR_TINTS.length];
   el.style.background = `radial-gradient(circle at 35% 30%, color-mix(in srgb, ${tint} 76%, #fff), ${tint})`;
-  el.style.backgroundImage = "";
+  el.style.backgroundSize = "";
+  el.style.backgroundPosition = "";
+  el.style.backgroundRepeat = "";
   el.classList.remove("has-photo");
   const customUrl = state.personPhotoUrls.get(Number(person.nr));
   if (customUrl) {
@@ -314,7 +318,7 @@ function paintAvatar(el, person) {
     el.classList.add("has-photo");
     return;
   }
-  if (person.hasPhoto === false) return;
+  if (person.hasPhoto === false || !isHostPerson(person, state.config)) return;
   // Round face crop from the already loaded (code-gated) family photo.
   const photo = state.config?.photo;
   const src = ui.sharp?.currentSrc || ui.sharp?.src;
@@ -612,10 +616,8 @@ function placeholderPortraitSvg(person) {
       </radialGradient>
     </defs>
     <rect width="200" height="240" fill="url(#${gid})"/>
-    <ellipse cx="100" cy="238" rx="72" ry="70" fill="${pal.bust}" opacity="0.92"/>
-    <circle cx="100" cy="100" r="42" fill="${pal.head}" opacity="0.95"/>
-    <circle cx="100" cy="100" r="42" fill="none" stroke="rgba(255,250,242,0.35)" stroke-width="2"/>
-    <text x="100" y="116" text-anchor="middle" font-family="Fraunces, Georgia, serif" font-size="48" font-weight="600" fill="${pal.ink}">${initial}</text>
+    <circle cx="100" cy="120" r="65" fill="none" stroke="rgba(255,250,242,0.45)" stroke-width="2"/>
+    <text x="100" y="143" text-anchor="middle" font-family="Fraunces, Georgia, serif" font-size="76" font-weight="600" fill="#F6EFE3">${initial}</text>
   </svg>`;
 }
 
@@ -635,7 +637,7 @@ function paintPortrait(el, person, shape = "std") {
     el.classList.add("has-photo");
     return;
   }
-  if (person.hasPhoto === false) {
+  if (person.hasPhoto === false || !isHostPerson(person, state.config)) {
     el.style.backgroundImage = "";
     el.classList.remove("has-photo");
     return;
@@ -1461,14 +1463,29 @@ async function loadPersonPhotos() {
 }
 
 async function loadMedia() {
-  const files = state.config.photo.files || {};
+  await purgeLegacyMedia();
+  const files = state.config.photo?.files || {};
   const sharp = files.webp || files.jpg;
-  const sharpKey = state.config.photo.version ? `${sharp}?v=${encodeURIComponent(state.config.photo.version)}` : sharp;
-  // SIM-data protection: never re-fetch family.webp unless its version/path actually changed.
-  if (sharpKey !== state.loadedSharpKey || !ui.sharp.naturalWidth) {
+  const sharpKey = state.config.photo?.version ? `${sharp}?v=${encodeURIComponent(state.config.photo.version)}` : sharp;
+  const identity = Number(state.identity?.nr || localStorage.getItem(STORAGE_IDENTITY) || 0);
+  // Hanna's own iPad never displays her portrait. V2.0.1 therefore needs no
+  // new image download there; self-uploaded guest photos remain cached.
+  const hostSkipsOwnPhoto = !!state.config.photo?.legacyOnlyHost && identity === Number(state.config.hostNr);
+  state.sharedMediaSkipped = hostSkipsOwnPhoto;
+  if (hostSkipsOwnPhoto) {
+    if (ui.sharp.getAttribute("src")) {
+      ui.sharp.removeAttribute("src");
+      state.loadedSharpKey = "";
+    }
+  } else if (sharp && (sharpKey !== state.loadedSharpKey || !ui.sharp.naturalWidth)) {
+    // SIM-data protection: reuse the cached portrait unless its version changed.
+    if (state.loadedSharpKey && /^family/.test(state.loadedSharpKey)) {
+      ui.sharp.removeAttribute("src");
+      state.loadedSharpKey = "";
+    }
     const sharpUrl = await mediaUrl(state.code, sharpKey);
     ui.sharp.src = sharpUrl;
-    ui.sharp.alt = "Familienporträts";
+    ui.sharp.alt = "Porträt von Hanna";
     await ui.sharp.decode().catch(() => {});
     state.loadedSharpKey = sharpKey;
   }
@@ -1491,7 +1508,7 @@ async function refreshConfigIfChanged({ force = false } = {}) {
   state.lastConfigCheck = now;
   try {
     const next = await loadConfig(state.code);
-    if (Array.isArray(next.registered)) setRegisteredNrs(next.registered);
+    if (!state.registeredPinned && Array.isArray(next.registered)) setRegisteredNrs(next.registered);
     const nextFp = configFingerprint(next);
     if (nextFp && nextFp !== state.configFp) {
       state.config = next;
@@ -1506,16 +1523,144 @@ async function refreshConfigIfChanged({ force = false } = {}) {
   return false;
 }
 
+const STORAGE_PENDING_INVITE = "hannafon-pending-invite";
+const STORAGE_INSTALL_HANDOFF = "hannafon-install-handoff";
+let browserOnboardingPending = false;
+let pendingInviteMemory = "";
+let pendingInviteExplicit = false;
+let launchHandoff = "";
+let installManifestCode = "";
+let installManifestUrl = "";
+
+function onboardingGet(key) {
+  try { return localStorage.getItem(key) || ""; } catch { return ""; }
+}
+function onboardingSet(key, value) {
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch { /* keep in memory */ }
+}
+function clearInstallStorage() {
+  onboardingSet(STORAGE_PENDING_INVITE, "");
+  pendingInviteMemory = "";
+  pendingInviteExplicit = false;
+}
+function isDesktopBrowser() {
+  const ua = navigator.userAgent || "";
+  if (/Android|iPhone|iPod|iPad/i.test(ua)) return false;
+  if (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1) return false;
+  return true;
+}
+function installationCode() {
+  if (pendingInviteMemory) return pendingInviteMemory;
+  const pending = onboardingGet(STORAGE_PENDING_INVITE);
+  if (pending) return pending;
+  const stored = state.code || onboardingGet(STORAGE_CODE);
+  return stored && !isHostSession(stored) ? stored : "";
+}
+
 function consumeInviteCode() {
   const url = new URL(location.href);
-  const raw = url.searchParams.get("code") || url.searchParams.get("familie") || "";
-  if (raw) {
+  let raw = url.searchParams.get("code") || url.searchParams.get("familie") || "";
+  const handoff = url.searchParams.get("installation") === "1";
+  if (raw || url.searchParams.has("installation")) {
     url.searchParams.delete("code");
     url.searchParams.delete("familie");
+    url.searchParams.delete("installation");
     history.replaceState({}, "", url.pathname + url.search + url.hash);
+  }
+  // A home-screen icon opens the same start URL on every launch. Use its
+  // embedded invitation only once, so an old installation cannot undo a
+  // later family-code renewal or replace Hanna's device-bound session.
+  if (raw && handoff && (isStandaloneApp() || onboardingGet(STORAGE_IDENTITY))) {
+    const normalized = normalizeCode(raw);
+    const stored = onboardingGet(STORAGE_CODE);
+    if (isStandaloneApp()) {
+      if (onboardingGet(STORAGE_INSTALL_HANDOFF) === normalized || isHostSession(stored) ||
+          Number(onboardingGet(STORAGE_IDENTITY)) === 10 && stored) {
+        raw = "";
+      } else if (stored && normalizeCode(stored) === normalized) {
+        onboardingSet(STORAGE_INSTALL_HANDOFF, normalized);
+        raw = "";
+      } else {
+        launchHandoff = normalized;
+      }
+    }
   }
   return raw;
 }
+
+function absoluteInstallManifest(base, code) {
+  const origin = location.origin;
+  const app = new URL("/hannafon/", origin).href;
+  const start = new URL(app);
+  start.searchParams.set("code", code);
+  start.searchParams.set("installation", "1");
+  return {
+    ...base,
+    id: base.id || "/hannafon/",
+    start_url: start.href,
+    scope: new URL(base.scope || "/hannafon/", origin).href,
+    icons: (base.icons || []).map((icon) => ({ ...icon, src: new URL(icon.src, app).href })),
+  };
+}
+
+const INSTALL_MANIFEST = {"id": "/hannafon/", "name": "Hannafon", "short_name": "Hannafon", "description": "Familien-Videoanrufe", "start_url": "/hannafon/", "scope": "/hannafon/", "display": "standalone", "display_override": ["fullscreen", "standalone"], "orientation": "any", "background_color": "#000000", "theme_color": "#000000", "lang": "de", "icons": [{"src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"}, {"src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"}, {"src": "./icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}]};
+
+function syncInstallHandoff(screen = state.screen) {
+  if (isStandaloneApp()) return;
+  const code = onboardingGet(STORAGE_IDENTITY) === "10" ? "" : installationCode();
+  const link = document.querySelector('link[rel="manifest"]');
+  if (link) {
+    const useServiceWorker = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+    const wanted = code ? `${useServiceWorker ? "sw" : "blob"}:${code}` : "";
+    if (wanted !== installManifestCode) {
+      const next = link.cloneNode();
+      let href = "./manifest.webmanifest";
+      const previous = installManifestUrl;
+      installManifestUrl = "";
+      if (code && useServiceWorker) {
+        const u = new URL("./manifest.webmanifest", new URL("/hannafon/", location.origin));
+        u.searchParams.set("installation", code);
+        href = u.href;
+      } else if (code) {
+        const blob = new Blob([JSON.stringify(absoluteInstallManifest(INSTALL_MANIFEST, code))], { type: "application/manifest+json" });
+        installManifestUrl = URL.createObjectURL(blob);
+        href = installManifestUrl;
+      }
+      next.setAttribute("href", href);
+      link.replaceWith(next);
+      if (previous) URL.revokeObjectURL(previous);
+      installManifestCode = wanted;
+    }
+  }
+
+  // Some iOS versions save the current page URL instead of manifest.start_url.
+  // Keep the same invitation in that URL throughout the browser setup.
+  try {
+    const url = new URL(location.href);
+    const keep = !!code && !onboardingGet(STORAGE_IDENTITY) &&
+      ["onboardDevice", "onboardGuide", "code", "setupList"].includes(screen);
+    const had = url.searchParams.get("installation") === "1";
+    if (keep) {
+      url.searchParams.delete("familie");
+      url.searchParams.set("code", code);
+      url.searchParams.set("installation", "1");
+    } else if (had) {
+      url.searchParams.delete("code");
+      url.searchParams.delete("installation");
+    }
+    if (url.href !== location.href) history.replaceState(history.state, "", url.pathname + url.search + url.hash);
+  } catch { /* ignore */ }
+
+  const note = document.getElementById("guide-invite-note");
+  if (note) {
+    show(note, !!code);
+  }
+}
+
+navigator.serviceWorker?.addEventListener?.("controllerchange", () => syncInstallHandoff());
 
 function incomingFromUrl() {
   const url = new URL(location.href);
@@ -1535,11 +1680,18 @@ async function afterAuth(cfg, code) {
   state.code = credential(code);
   localStorage.setItem(STORAGE_CODE, state.code);
   localStorage.removeItem(STORAGE_CODE_RENEWAL);
+  clearInstallStorage();
+  browserOnboardingPending = false;
+  if (launchHandoff) {
+    onboardingSet(STORAGE_INSTALL_HANDOFF, launchHandoff);
+    launchHandoff = "";
+  }
   setCodeNotice("");
   await loadMedia();
   const idNr = Number(localStorage.getItem(STORAGE_IDENTITY) || 0);
   state.identity = idNr ? personByNr(idNr) : null;
   await restorePendingPhoto();
+  prepareExistingDevicePhoto();
   applyKeepAlivePref();
   syncWakeLock();
   if (state.identity) connectSignaling();
@@ -1636,7 +1788,7 @@ function showInstallGuide(platform) {
       li.className = "guide-step";
       li.innerHTML = `<span class="guide-num">${i + 1}</span><div class="guide-body"><strong></strong><span></span></div>`;
       li.querySelector("strong").textContent = st.head;
-      li.querySelector("span").textContent = st.body;
+      li.querySelector(".guide-body > span").textContent = st.body;
       ui.guideSteps.appendChild(li);
     });
   }
@@ -1644,17 +1796,76 @@ function showInstallGuide(platform) {
   showScreen("onboardGuide");
 }
 
+function showDeviceOnboarding() {
+  const hint = document.getElementById("onboard-desktop-hint");
+  if (hint) show(hint, isDesktopBrowser());
+  const guideHint = document.getElementById("guide-desktop-hint");
+  if (guideHint) show(guideHint, isDesktopBrowser());
+  showScreen("onboardDevice");
+}
+
 function showCodeScreen() {
   setCodeNotice("");
   show(ui.btnCodeBackGuide, !isStandaloneApp());
+  if (browserOnboardingPending) {
+    const value = installationCode();
+    ui.codeInput.value = value || "";
+  }
   showScreen("code");
 }
 
 ui.btnChooseIphone?.addEventListener("click", () => showInstallGuide("iphone"));
 ui.btnChooseAndroid?.addEventListener("click", () => showInstallGuide("android"));
-ui.btnSkipOnboard?.addEventListener("click", () => showCodeScreen());
-ui.btnGuideContinue?.addEventListener("click", () => showCodeScreen());
-ui.btnGuideBack?.addEventListener("click", () => showScreen("onboardDevice"));
+async function continueAfterInstallGuide() {
+  const identity = Number(onboardingGet(STORAGE_IDENTITY) || 0);
+  const stored = state.code || onboardingGet(STORAGE_CODE);
+  const code = installationCode();
+  // Existing devices can return directly to their app after reading the guide.
+  if (browserOnboardingPending && identity && stored &&
+      (!code || normalizeCode(code) === normalizeCode(stored))) {
+    browserOnboardingPending = false;
+    if (state.code && state.config) {
+      clearInstallStorage();
+      goHome();
+      return;
+    }
+    try {
+      authBooting = true;
+      const cfg = await loadConfig(stored);
+      clearInstallStorage();
+      await afterAuth(cfg, stored);
+      return;
+    } catch (err) {
+      showCodeScreen();
+      if (!transientAuthError(err)) showRenewalScreen();
+      else {
+        ui.codeError.textContent = "Keine Verbindung – bitte versuche es erneut.";
+        show(ui.codeError, true);
+      }
+      return;
+    } finally {
+      authBooting = false;
+    }
+  }
+  showCodeScreen();
+  if (browserOnboardingPending && code) {
+    setCodeNotice("Dein Familiencode wurde übernommen. Tippe auf „Weiter“.");
+  }
+}
+ui.btnSkipOnboard?.addEventListener("click", () => continueAfterInstallGuide());
+ui.btnGuideContinue?.addEventListener("click", () => continueAfterInstallGuide());
+ui.btnGuideBack?.addEventListener("click", () => showDeviceOnboarding());
+document.getElementById("btn-copy-invite-code")?.addEventListener("click", async () => {
+  const code = installationCode();
+  if (!code) return;
+  const status = document.getElementById("guide-copy-status");
+  try {
+    await navigator.clipboard.writeText(code);
+    if (status) status.textContent = "Familiencode kopiert.";
+  } catch {
+    if (status) status.textContent = "Kopieren nicht möglich. Gehe auf „Weiter zum Familiencode“, um den Code zu sehen.";
+  }
+});
 ui.btnCodeBackGuide?.addEventListener("click", () => {
   if (state.onboardPlatform) showInstallGuide(state.onboardPlatform);
   else showScreen("onboardDevice");
@@ -1666,6 +1877,10 @@ ui.btnPwaInstall?.addEventListener("click", async () => {
   deferredInstallPrompt = null;
   show(ui.btnPwaInstall, false);
 });
+
+function setupPersonName(person) {
+  return Number(person.nr) === 10 ? "Oma Hanna" : person.name;
+}
 
 // Step 4: "Wer bist du?" photo + name list with confirmation dialog
 function renderSetupList() {
@@ -1685,7 +1900,7 @@ function renderSetupList() {
       `<span class="ab-avatar"><span class="ab-letter"></span></span>` +
       `<span class="setup-person-name"></span>` +
       `<span class="setup-person-chev" aria-hidden="true">›</span>`;
-    btn.querySelector(".setup-person-name").textContent = p.name;
+    btn.querySelector(".setup-person-name").textContent = setupPersonName(p);
     btn.addEventListener("click", () => openSetupConfirm(p));
     li.appendChild(btn);
     ui.setupPeopleList.appendChild(li);
@@ -1695,7 +1910,7 @@ function renderSetupList() {
 
 function openSetupConfirm(person) {
   state.pendingSetupPerson = person;
-  if (ui.setupConfirmTitle) ui.setupConfirmTitle.textContent = `Bist du ${person.name}?`;
+  if (ui.setupConfirmTitle) ui.setupConfirmTitle.textContent = `Bist du ${setupPersonName(person)}?`;
   if (ui.setupConfirmAvatar) paintAvatar(ui.setupConfirmAvatar, person);
   show(ui.setupConfirmSheet, true);
 }
@@ -1712,6 +1927,8 @@ function confirmIdentity(person) {
   syncWakeLock();
   connectSignaling();
   goHome();
+  // Pick up photos uploaded while this device was still on the selection list.
+  if (isHostPerson(person, state.config)) refreshConfigIfChanged({ force: true });
 }
 
 ui.btnSetupConfirmYes?.addEventListener("click", () => confirmIdentity(state.pendingSetupPerson));
@@ -1797,6 +2014,7 @@ async function enrollCurrentHost() {
 }
 
 function lockGuestForRenewal() {
+  clearInstallStorage();
   state.signaling.close();
   const wasActive = !!(state.inCallWith || state.group || state.outgoing || state.pendingFrom);
   stopRingtone();
@@ -1878,8 +2096,30 @@ async function tryStoredCode() {
 
 async function startWithStoredCode() {
   const stored = localStorage.getItem(STORAGE_CODE) || "";
-  const invite = consumeInviteCode();
+  let invite = consumeInviteCode();
   const identity = Number(localStorage.getItem(STORAGE_IDENTITY) || 0);
+
+  // V2.0.1: a normal browser always starts the invitation/setup flow with the
+  // installation tutorial. Existing Hanna devices keep starting directly.
+  if (!isStandaloneApp() && identity !== 10) {
+    const renewal = !!localStorage.getItem(STORAGE_CODE_RENEWAL);
+    if (invite || (!identity && !(renewal && !stored))) {
+      if (invite) {
+        pendingInviteMemory = invite.trim();
+        pendingInviteExplicit = true;
+        onboardingSet(STORAGE_PENDING_INVITE, pendingInviteMemory);
+      }
+      browserOnboardingPending = true;
+      showDeviceOnboarding();
+      return;
+    }
+  }
+  // Android may share the browser's storage; standalone iOS uses its manifest.
+  if (isStandaloneApp() && !invite) {
+    const pending = onboardingGet(STORAGE_PENDING_INVITE);
+    if (pending && !identity) invite = pending;
+    else if (pending && identity && !stored) invite = pending;
+  }
   const code = invite || stored;
 
   if (!code) {
@@ -1894,7 +2134,7 @@ async function startWithStoredCode() {
       return;
     }
     if (isStandaloneApp()) showCodeScreen();
-    else showScreen("onboardDevice");
+    else showDeviceOnboarding();
     return;
   }
 
@@ -2260,6 +2500,9 @@ async function fullReset() {
   localStorage.removeItem(STORAGE_KEEPALIVE);
   localStorage.removeItem(STORAGE_REGISTERED);
   localStorage.removeItem(STORAGE_PHOTO_REQUIRED);
+  localStorage.removeItem(STORAGE_PHOTO_MIGRATION);
+  localStorage.removeItem(STORAGE_INSTALL_HANDOFF);
+  clearInstallStorage();
   await clearPendingPhoto();
   await clearMediaCache();
   revokeMedia();
@@ -3483,6 +3726,7 @@ async function disconnectThisDevice() {
   clearPendingPhoto();
   state.missed = [];
   state.identity = null;
+  await loadMedia().catch(() => {});
   applyKeepAlivePref();
   syncWakeLock();
   show(ui.ringSheet, false);
@@ -3556,6 +3800,32 @@ function setPhotoRequired(nr) {
 }
 function clearPhotoRequired() {
   try { localStorage.removeItem(STORAGE_PHOTO_REQUIRED); } catch { /* ignore */ }
+}
+
+// V2.0.1: existing guest devices without a self-uploaded photo get the
+// mandatory photo step once. Keep requiring it across reloads until completed.
+const STORAGE_PHOTO_MIGRATION = "hannafon-photo-migration-v2.0.1";
+function markPhotoMigration(nr) {
+  try {
+    const done = JSON.parse(localStorage.getItem(STORAGE_PHOTO_MIGRATION) || "[]");
+    if (!done.includes(Number(nr))) done.push(Number(nr));
+    localStorage.setItem(STORAGE_PHOTO_MIGRATION, JSON.stringify(done));
+  } catch { /* ignore */ }
+}
+function prepareExistingDevicePhoto() {
+  const person = state.identity && personByNr(state.identity.nr);
+  if (!person) return;
+  if (Number(person.nr) === 10 || isHostPerson(person, state.config)) return;
+  let done = [];
+  try { done = JSON.parse(localStorage.getItem(STORAGE_PHOTO_MIGRATION) || "[]"); } catch { /* ignore */ }
+  if (!Array.isArray(done)) done = [];
+  if (done.includes(Number(person.nr))) return;
+  const local = String(state.loadedPersonPhotoKeys.get(Number(person.nr)) || "").startsWith("local:");
+  if (!person.selfPhoto && !person.photoUrl && !local) {
+    setPhotoRequired(person.nr);
+  }
+  // If the server has a photo, keep any still-unfinished initial setup requirement.
+  markPhotoMigration(person.nr);
 }
 
 const selfPhoto = {
@@ -3896,8 +4166,14 @@ window.__hannafonTest = {
   signalingTiming: (hb, pong) => state.signaling.setTiming(hb, pong),
   wakeLockHeld: () => !!wakeLock,
   syncWakeLock: () => syncWakeLock(),
-  ready: () => !!(state.config && state.layout && ui.sharp?.naturalWidth),
+  ready: () => !!(state.config && state.layout && (ui.sharp?.naturalWidth || state.sharedMediaSkipped)),
   localStream: () => state.localStream,
+  // V2.0.1 UI checks: render local call/missed-call presentations without placing a call.
+  showTestMissed: (nr) => {
+    onMissed({ items: [{ from: Number(nr), count: 1, last: Date.now() }] });
+    openAddressbook("missed");
+  },
+  showTestIncoming: (nr) => onRemoteCall({ from: Number(nr), sdp: "v=0", callId: "test-" + Date.now() }),
   facePoint(nr) {
     const p = personByNr(nr);
     if (!p) return null;

@@ -63,6 +63,35 @@ export async function mediaUrl(code, path, { bust = false } = {}) {
   return url;
 }
 
+// V2.0.1: remove previously supplied family photos from existing caches.
+// Keep the media cache itself and all self-uploaded portraits.
+export async function purgeLegacyMedia() {
+  if (typeof caches === "undefined") return;
+  const legacy = (u) => {
+    const i = u.indexOf("/api/media/");
+    if (i < 0) return false;
+    const key = new URL(u).pathname.slice(new URL(u).pathname.indexOf("/api/media/") + "/api/media/".length);
+    return /^family(?:-blur)?\.(?:webp|jpe?g)$/.test(key) || (key.startsWith("masks/") && key !== "masks/10.webp");
+  };
+  try {
+    for (const name of await caches.keys()) {
+      if (!name.startsWith("hannafon-media-")) continue;
+      const cache = await caches.open(name);
+      for (const req of await cache.keys()) {
+        if (legacy(req.url)) await cache.delete(req);
+      }
+    }
+    for (const [key, url] of objectUrls) {
+      if (legacy(`https://local/api/media/${key}`)) {
+        URL.revokeObjectURL(url);
+        objectUrls.delete(key);
+      }
+    }
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 export function revokeMedia() {
   for (const u of objectUrls.values()) URL.revokeObjectURL(u);
   objectUrls.clear();

@@ -1,5 +1,5 @@
-const VERSION = "V2.0";
-const CACHE = "hannafon-v2.0";
+const VERSION = "V2.0.1";
+const CACHE = "hannafon-v2.0.1";
 const SHELL = [
   "./",
   "./index.html",
@@ -39,6 +39,19 @@ self.addEventListener("activate", (event) => {
       const keys = await caches.keys();
       const upgraded = keys.some((k) => k.startsWith("hannafon-") && k !== CACHE && !k.startsWith("hannafon-media-"));
       await Promise.all(keys.filter((k) => k !== CACHE && !k.startsWith("hannafon-media-")).map((k) => caches.delete(k)));
+      // Keep the media cache name and self-uploaded photos; drop retired images only.
+      for (const name of keys.filter((k) => k.startsWith("hannafon-media-"))) {
+        const cache = await caches.open(name);
+        for (const req of await cache.keys()) {
+          const path = new URL(req.url).pathname;
+          const i = path.indexOf("/api/media/");
+          if (i < 0) continue;
+          const key = path.slice(i + "/api/media/".length);
+          if (/^family(?:-blur)?\.(?:webp|jpe?g)$/.test(key) || (key.startsWith("masks/") && key !== "masks/10.webp")) {
+            await cache.delete(req);
+          }
+        }
+      }
       await self.clients.claim();
       if (upgraded) await reloadLegacyClients();
     })()
@@ -49,6 +62,23 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== "GET") return;
   if (url.pathname.includes("/api/")) return;
+  if (url.pathname.endsWith("/manifest.webmanifest") && url.searchParams.get("installation")) {
+    event.respondWith((async () => {
+      const baseUrl = new URL("./manifest.webmanifest", self.registration.scope).href;
+      let res = await caches.match(baseUrl);
+      if (!res) res = await fetch(baseUrl);
+      if (!res || !res.ok) return res || new Response("not found", { status: 404 });
+      const manifest = await res.json();
+      const start = new URL(manifest.start_url || "./", baseUrl);
+      start.searchParams.set("code", url.searchParams.get("installation"));
+      start.searchParams.set("installation", "1");
+      manifest.start_url = start.href;
+      return new Response(JSON.stringify(manifest), {
+        headers: { "Content-Type": "application/manifest+json", "Cache-Control": "no-store" },
+      });
+    })());
+    return;
+  }
   event.respondWith(
     caches.match(event.request).then((hit) => hit || fetch(event.request))
   );

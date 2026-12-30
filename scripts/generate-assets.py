@@ -321,4 +321,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit("Ab V2.0.1 deaktiviert: Dieses Skript würde die entfernten Familienfotos wiederherstellen.")

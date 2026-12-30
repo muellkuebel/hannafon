@@ -20,6 +20,7 @@
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#000000">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000">
   <title>Hannafon</title>
+  <meta name="referrer" content="no-referrer">
   <script>
     // Lets a newly activated service worker distinguish this app from older
     // cached versions that cannot handle a renewed family code.
@@ -58,6 +59,7 @@
       <div class="panel onboard-panel">
         <p class="onboard-kicker">Willkommen bei Hannafon</p>
         <h1>Welches Handy nutzt du?</h1>
+        <p id="onboard-desktop-hint" class="onboard-desktop-hint hidden" hidden>Öffne diesen Link am besten auf deinem Handy</p>
         <p class="lede">Wir zeigen dir kurz, wie du Hannafon als App auf deinem Handy speicherst.</p>
         <div class="onboard-choices">
           <button type="button" id="btn-choose-iphone" class="onboard-choice">
@@ -79,7 +81,7 @@
             </span>
           </button>
         </div>
-        <button type="button" id="btn-skip-onboard" class="link-btn onboard-skip">Schon installiert? Direkt zum Familiencode</button>
+        <button type="button" id="btn-skip-onboard" class="link-btn onboard-skip hidden" hidden>Schon installiert? Direkt zum Familiencode</button>
       </div>
     </section>
 
@@ -88,7 +90,13 @@
       <div class="panel onboard-panel onboard-guide-panel">
         <p id="guide-kicker" class="onboard-kicker">So installierst du Hannafon</p>
         <h1 id="guide-title">Auf dem iPhone</h1>
+        <p id="guide-desktop-hint" class="onboard-desktop-hint hidden" hidden>Öffne diesen Link am besten auf deinem Handy</p>
         <ol id="guide-steps" class="guide-steps"></ol>
+        <div id="guide-invite-note" class="guide-invite-note hidden" hidden>
+          <p>Dein Familiencode wird beim Installieren übernommen. Falls die installierte App trotzdem danach fragt, kannst du ihn hier kopieren.</p>
+          <button type="button" id="btn-copy-invite-code" class="link-btn">Familiencode kopieren</button>
+          <p id="guide-copy-status" aria-live="polite"></p>
+        </div>
         <button type="button" id="btn-pwa-install" class="pill pill-amber hidden" hidden>Jetzt direkt installieren</button>
         <div class="onboard-actions">
           <button type="button" id="btn-guide-continue" class="pill pill-green">Weiter zum Familiencode</button>
@@ -116,7 +124,7 @@
     <section id="screen-setup-list" class="screen screen-setup-list hidden" hidden aria-label="Wer bist du?">
       <div class="setup-list-head">
         <h1>Wer bist du?</h1>
-        <p class="lede">Tippe auf dein Foto und deinen Namen.</p>
+        <p class="lede">Tippe auf deinen Namen.</p>
       </div>
       <ul id="setup-people-list" class="setup-people-list"></ul>
     </section>
@@ -373,7 +381,7 @@
     <div id="taken-toast" class="taken-toast hidden" hidden>Anderswo angenommen</div>
 
     <div id="reset-sheet" class="reset-sheet hidden" hidden>
-      <p class="version">Hannafon V2.0</p>
+      <p class="version">Hannafon V2.0.1</p>
       <button type="button" id="btn-reset" class="pill pill-ink">Alles zurücksetzen</button>
       <button type="button" id="btn-reset-cancel" class="btn-text">Abbrechen</button>
     </div>

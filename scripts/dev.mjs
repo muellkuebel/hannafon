@@ -40,10 +40,8 @@ function copyMedia() {
   fs.mkdirSync(mediaDir, { recursive: true });
   const allow = new Set([
     "people.json",
-    "family.webp",
-    "family.jpg",
-    "family-blur.webp",
-    "family-blur.jpg",
+    "hanna.webp",
+    "hanna.jpg",
   ]);
   for (const name of fs.readdirSync(privateDir)) {
     if (allow.has(name)) fs.copyFileSync(path.join(privateDir, name), path.join(mediaDir, name));
@@ -53,7 +51,7 @@ function copyMedia() {
   if (fs.existsSync(maskSrc)) {
     fs.mkdirSync(maskDst, { recursive: true });
     for (const name of fs.readdirSync(maskSrc)) {
-      if (name.endsWith(".webp") || name.endsWith(".png")) {
+      if (name === "10.webp") {
         fs.copyFileSync(path.join(maskSrc, name), path.join(maskDst, name));
       }
     }

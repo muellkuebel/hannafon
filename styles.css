@@ -1804,7 +1804,7 @@ html.is-tablet #app {
 }
 .onboard-panel {
   width: min(100%, 460px);
-  margin: auto 0;
+  margin: auto;
   text-align: center;
 }
 .onboard-kicker {
@@ -2286,3 +2286,46 @@ html.is-tablet #app {
 @media (prefers-reduced-motion: reduce) {
   .wall-item.wall-appear { animation: none; }
 }
+
+/* V2.0.1: installation tutorial and invitation handoff */
+.onboard-desktop-hint {
+  margin: 0 0 14px;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: #e4e8d8;
+  color: #314b32;
+  font-weight: 700;
+  line-height: 1.4;
+}
+.guide-invite-note {
+  margin: 16px 0 0;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: rgba(255, 250, 242, 0.72);
+  font-size: 14px;
+  line-height: 1.45;
+  text-align: center;
+}
+.guide-invite-note p { margin: 0 0 6px; }
+.guide-invite-note p:last-child { margin: 0; }
+#guide-copy-status:empty { display: none; }
+
+/* V2.0.1: keep the entire installation guide reachable on small phones. */
+.screen-onboard .onboard-choices { width: 100%; }
+#screen-onboard-guide .onboard-guide-panel {
+  justify-content: flex-start;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-top: calc(20px + var(--safe-t));
+  padding-bottom: calc(20px + var(--safe-b));
+  gap: 10px;
+}
+#screen-onboard-guide .onboard-guide-panel > * { flex-shrink: 0; }
+#screen-onboard-guide .onboard-guide-panel > :first-child { margin-top: auto; }
+#screen-onboard-guide .onboard-guide-panel > :last-child { margin-bottom: auto; }
+#screen-onboard-guide .guide-steps { width: 100%; margin: 4px 0; gap: 9px; }
+#screen-onboard-guide .guide-step { padding: 10px 13px; }
+#screen-onboard-guide .guide-body { font-size: 15px; line-height: 1.32; }
+#screen-onboard-guide .guide-invite-note { width: 100%; margin: 0; padding: 8px 12px; font-size: 13px; }
+#screen-onboard-guide .guide-invite-note .link-btn { margin: 0; padding: 3px 8px; font-size: 13px; }
+#screen-onboard-guide .onboard-actions { width: 100%; }

@@ -1,6 +1,6 @@
 # Hannafon
 
-Lokale PWA für Familien-Videoanrufe (V2.0). Vanilla HTML, CSS und JavaScript.
+Lokale PWA für Familien-Videoanrufe (V2.0.1). Vanilla HTML, CSS und JavaScript.
 
 Live-Test (GitHub Pages + Cloudflare Worker):
 https://muellkuebel.github.io/hannafon/
@@ -26,7 +26,7 @@ npm run test:e2e
 
 ## Hinweise
 
-- Service-Worker-Cache: `hannafon-v2.0`
+- Service-Worker-Cache: `hannafon-v2.0.1`
 - Verstecktes Zurücksetzen: die obere rechte Ecke fünf Sekunden gedrückt halten (unsichtbare Fläche, seit V1.06 ohne sichtbaren Hannafon-Schriftzug; löscht auch den Familien-Code). Bei offenem Adressbuch nicht erreichbar.
 - Empfänger können unten auf Standby „Dieses Gerät trennen“ tippen: nur dieses Gerät, der Familien-Code bleibt
 - Mehrere Geräte pro Person: jedes Gerät hat eine eigene ID, ein Anruf klingelt überall, das erste Annehmen gewinnt
@@ -58,3 +58,14 @@ npm run test:e2e
 - TURN (V2.0): `/api/config` liefert STUN plus TURN aus den Worker-Secrets `TURN_URL` (kommagetrennt), `TURN_USER`, `TURN_PASS`, optional Cloudflare Realtime TURN (`CF_TURN_KEY_ID`, `CF_TURN_API_TOKEN`, Vorrang). Ohne Secrets nur STUN. Vor jedem Anruf wird die Konfiguration frisch geladen (2 s Timeout).
 - Nur eingerichtete Personen (V2.0): Hanna sieht auf der Museumswand und im Adressbuch nur Personen, die Hannafon eingerichtet haben. Die Wand passt sich automatisch an 0–21 Personen an.
 - Familiencode wechseln (V2.0): Hannas bereits registriertes Gerät stellt sich über sein Gerätegeheimnis automatisch um; das Durable Object speichert nur dessen Hash. Gäste geben den neuen Code einmal ein und bleiben dieselbe Person. VAPID und Push-Abos bleiben unverändert. Test: `npm run test:rotation`.
+
+## V2.0.1
+
+- Von den ursprünglich hinterlegten Fotos bleibt nur Hanna (#10) als freigestelltes Privatporträt (`hanna.webp` / `hanna.jpg`). Alle anderen zeigen ihr selbst hochgeladenes Foto oder ein Monogramm. Selbst hochgeladene Fotos im Durable Object bleiben erhalten.
+- Bereits eingerichtete Geräte außer Hanna (#10) ohne eigenes Foto erhalten beim nächsten Öffnen einmal den verpflichtenden Foto-Schritt.
+- In „Wer bist du?“ und der Bestätigung heißt Hanna (#10) „Oma Hanna“; Hannah (#21) bleibt unverändert.
+- Einladungslinks zeigen im normalen Browser zuerst die Gerätewahl und die Installationsanleitung. Auf dem Desktop erscheint zusätzlich der Hinweis, den Link am Handy zu öffnen. Das Installationsmanifest übernimmt den Code in die installierte PWA. Installierte PWAs überspringen die Anleitung.
+- App-Cache `hannafon-v2.0.1`; Medien-Cache bleibt `hannafon-media-v1.01`. Hannas eingerichtetes iPad lädt kein eigenes Porträt herunter.
+- Das frühere Skript `scripts/generate-assets.py` ist deaktiviert, damit es die alten Familienfotos nicht wiederherstellt.
+
+Private Medien für den Deploy: Das Verzeichnis `worker/private-media/` vollständig durch den aktuellen Inhalt von `../PRIVAT/worker-private-media/` ersetzen (nicht nur darüberkopieren). Erlaubt sind `people.json`, `hanna.webp`, `hanna.jpg` und `masks/10.webp`.

@@ -107,7 +107,7 @@ from PIL import Image
 import sys, os
 d=sys.argv[1]
 im=Image.new("RGB",(800,600),(180,160,130))
-for n in ["family","family-blur"]:
+for n in ["family","family-blur","hanna"]:
  im.save(os.path.join(d,n+".webp"),"WEBP")
  im.save(os.path.join(d,n+".jpg"),"JPEG")
 `, path.join(tmp, "media")]);
@@ -117,7 +117,7 @@ const people = [1, 2, 3, 10].map((nr, i) => ({
 }));
 fs.writeFileSync(path.join(tmp, "media/people.json"), JSON.stringify({
   version: "V2.0", hostNr: 10,
-  photo: { original: [800, 600], width: 800, height: 600, files: { webp: "family.webp", jpg: "family.jpg", blurWebp: "family-blur.webp", blurJpg: "family-blur.jpg" } },
+  photo: { original: [800, 600], width: 800, height: 600, files: { webp: "hanna.webp", jpg: "hanna.jpg" }, version: "hanna-v2.0.1", legacyOnlyHost: true },
   people,
 }));
 fs.writeFileSync(path.join(tmp, "worker/wrangler.toml"), `
@@ -230,8 +230,10 @@ const connected = (page) => page.evaluate(() => !!window.__hannafonTest?.signali
 
 async function setup(page, nr, code = OLD) {
   await page.goto(APP, { waitUntil: "load" });
-  const skip = page.locator("#btn-skip-onboard");
-  if (await skip.isVisible({ timeout: 2000 }).catch(() => false)) await skip.click();
+  if (await page.locator("#screen-onboard-device").isVisible({ timeout: 2000 }).catch(() => false)) {
+    await page.locator("#btn-choose-iphone").click();
+    await page.locator("#btn-guide-continue").click();
+  }
   await page.locator("#code-input").fill(code);
   await page.locator("#code-form button[type=submit]").click();
   await page.locator(`.setup-person-btn[data-nr="${nr}"]`).click({ timeout: 15000 });
@@ -360,7 +362,8 @@ export async function runRotationTests() {
     assert.equal(h1.identity, "10");
     assert.equal(h1.device, h0.device);
     assert.equal(h1.code, token(h0.device, JSON.parse(h0.secret).secret));
-    assert.equal((await req("/api/media/family.webp", h1.code)).status, 200);
+    assert.equal((await req("/api/media/hanna.webp", h1.code)).status, 200);
+    assert.equal((await req("/api/media/family.webp", h1.code)).status, 404);
     assert.ok(hanna.wsUrls.every((u) => !u.includes("hfhost-")), "device secret must not appear in URL");
     results.push("running Hanna iPad switched automatically");
 
