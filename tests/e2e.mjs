@@ -2849,6 +2849,8 @@ async function run() {
       results.push(await runV201Tests({ browser, familyCode, syntheticPortraitFile }));
       const { runV202Tests } = await import("./v202.mjs");
       results.push(await runV202Tests({ browser, familyCode }));
+      const { runV203Tests } = await import("./v203.mjs");
+      results.push(await runV203Tests({ browser, familyCode }));
     }
 
     // V2.0: TURN — /api/config of the dev worker (no TURN secrets locally) lists STUN only;
@@ -2870,8 +2872,8 @@ async function run() {
 
     // Structural push endpoint (no delivery assertion locally)
     const health = await fetch(HEALTH).then((r) => r.json());
-    if (!health.ok || health.version !== "V2.0.2") throw new Error("health/version");
-    results.push("worker health V2.0.2");
+    if (!health.ok || health.version !== "V2.0.3") throw new Error("health/version");
+    results.push("worker health V2.0.3");
 
     console.log("E2E OK:", results.join(", "));
     console.log("screenshots:", fs.readdirSync(shots).join(", "));

@@ -2329,3 +2329,21 @@ html.is-tablet #app {
 #screen-onboard-guide .guide-invite-note { width: 100%; margin: 0; padding: 8px 12px; font-size: 13px; }
 #screen-onboard-guide .guide-invite-note .link-btn { margin: 0; padding: 3px 8px; font-size: 13px; }
 #screen-onboard-guide .onboard-actions { width: 100%; }
+
+/* V2.0.3: visible hint when the own camera delivers no picture. */
+.camera-hint {
+  position: absolute;
+  left: 50%;
+  top: 18%;
+  transform: translateX(-50%);
+  z-index: 6;
+  max-width: 80%;
+  padding: 0.8em 1.2em;
+  border-radius: 18px;
+  background: rgba(180, 40, 40, 0.92);
+  color: #fff;
+  font-size: clamp(1.1rem, 2.4vw, 1.8rem);
+  font-weight: 600;
+  text-align: center;
+}
+.camera-hint.hidden { display: none; }

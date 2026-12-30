@@ -1168,7 +1168,7 @@ function sanitizeDiag(body) {
     local: str(body.local, 80),
     peers,
     remote,
-    notes: Array.isArray(body.notes) ? body.notes.slice(0, 12).map((x) => str(x, 60)) : [],
+    notes: Array.isArray(body.notes) ? body.notes.slice(0, 24).map((x) => str(x, 70)) : [],
     errors: Array.isArray(body.errors) ? body.errors.slice(0, 6).map((x) => str(x, 120)) : [],
   };
 }

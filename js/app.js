@@ -45,6 +45,12 @@ import {
 import { Signaling } from "./signaling.js";
 import {
   getLocalStream,
+  reacquireCamera,
+  releaseLocalStream,
+  videoTrackLive,
+  cameraLog,
+  gumCallCount,
+  onCameraEvent,
   primeMediaPermission,
   refreshMediaPermissionState,
   mediaPermissionState,
@@ -52,7 +58,6 @@ import {
   createPeer,
   addIce,
   flushIce,
-  stopStream,
   closePeer,
   applySendCaps,
   readSendCaps,
@@ -2679,23 +2684,46 @@ function remoteVideos() {
 function warmRemotePlayback() {
   remoteWarmed = true;
   const v = ui.remoteVideo;
-  if (!v) return;
-  v.setAttribute("playsinline", "");
-  v.setAttribute("webkit-playsinline", "");
-  v.playsInline = true;
-  try {
-    const p = v.play();
-    if (p && p.catch) p.catch(() => {});
-  } catch { /* ignore */ }
+  if (v) {
+    v.setAttribute("playsinline", "");
+    v.setAttribute("webkit-playsinline", "");
+    v.playsInline = true;
+    try {
+      const p = v.play();
+      if (p && p.catch) p.catch(() => {});
+    } catch { /* ignore */ }
+  }
+  // V2.0.3: unlock the separate remote audio element inside the tap.
+  const a = remoteAudioEl();
+  if (a) {
+    try {
+      const p = a.play();
+      if (p && p.catch) p.catch(() => {});
+    } catch { /* ignore */ }
+  }
   try { sharedAudioContext?.()?.resume?.()?.catch?.(() => {}); } catch { /* ignore */ }
+}
+
+function remoteAudioEl() {
+  return document.getElementById("remote-audio");
 }
 
 function stopRemoteAudioFallback(v) {
   const node = remoteAudioNodes.get(v);
-  if (!node) return;
-  try { node.src.disconnect(); } catch { /* ignore */ }
-  remoteAudioNodes.delete(v);
-  if (v) v.muted = false;
+  if (node) {
+    try { node.src.disconnect(); } catch { /* ignore */ }
+    remoteAudioNodes.delete(v);
+  }
+  const a = remoteAudioEl();
+  if (a && (!v || v === ui.remoteVideo || state.group)) {
+    try { a.pause(); } catch { /* ignore */ }
+    a.srcObject = null;
+  }
+  for (const el of document.querySelectorAll("audio.remote-audio-tile")) {
+    try { el.pause(); } catch { /* ignore */ }
+    el.srcObject = null;
+    el.remove();
+  }
 }
 
 function routeRemoteAudioViaContext(v) {
@@ -2705,7 +2733,10 @@ function routeRemoteAudioViaContext(v) {
   if (!ctx) return false;
   const existing = remoteAudioNodes.get(v);
   if (existing && existing.stream === stream) return true;
-  if (existing) stopRemoteAudioFallback(v);
+  if (existing) {
+    try { existing.src.disconnect(); } catch { /* ignore */ }
+    remoteAudioNodes.delete(v);
+  }
   try {
     const src = ctx.createMediaStreamSource(stream);
     src.connect(ctx.destination);
@@ -2717,8 +2748,6 @@ function routeRemoteAudioViaContext(v) {
   }
 }
 
-// Try to start remote playback; if the browser blocks unmuted playback, play
-// the video muted and route the sound through the unlocked AudioContext.
 // V2.0.2: assign the remote stream and, when tracks are added later (audio and
 // video often arrive as two "track" events), re-assign it so older WebKit
 // picks up the newly added track.
@@ -2732,22 +2761,63 @@ function attachRemoteStream(v, stream) {
   v._attachedTracks = stream.getTracks().length;
 }
 
+// V2.0.3: remote sound plays through its own <audio> element, independent of
+// whether the <video> element ever receives frames. On iOS a <video> whose
+// video track delivers nothing (readyState 0) does not play its audio either.
+function audioSinkFor(v) {
+  if (v === ui.remoteVideo && !state.group) return remoteAudioEl();
+  let a = v._audioSink;
+  if (!a || !a.isConnected) {
+    a = document.createElement("audio");
+    a.className = "remote-audio-tile";
+    a.autoplay = true;
+    a.setAttribute("playsinline", "");
+    a.setAttribute("webkit-playsinline", "");
+    a.hidden = true;
+    document.body.appendChild(a);
+    v._audioSink = a;
+  }
+  return a;
+}
+
+async function playRemoteAudio(v) {
+  const stream = v.srcObject;
+  const tracks = stream?.getAudioTracks?.() || [];
+  if (!tracks.length) return;
+  const a = audioSinkFor(v);
+  if (!a) return;
+  let sink = a.srcObject;
+  const same = sink && sink.getAudioTracks().length === tracks.length && tracks.every((t) => sink.getAudioTracks().includes(t));
+  if (!same) {
+    sink = new MediaStream(tracks);
+    a.srcObject = sink;
+  }
+  a.muted = false;
+  if (!a.paused && a.readyState >= 2) return;
+  try {
+    await a.play();
+    if (remoteAudioNodes.has(v)) {
+      const node = remoteAudioNodes.get(v);
+      try { node.src.disconnect(); } catch { /* ignore */ }
+      remoteAudioNodes.delete(v);
+    }
+  } catch {
+    // Audio element blocked: use the unlocked AudioContext instead.
+    routeRemoteAudioViaContext(v);
+  }
+}
+
 async function tryPlayRemote() {
   for (const v of remoteVideos()) {
     v.setAttribute("playsinline", "");
     v.setAttribute("webkit-playsinline", "");
-    if (!v.paused && v.readyState >= 2 && !v.muted) continue;
+    // Picture only; sound comes from the separate audio element.
+    v.muted = true;
+    playRemoteAudio(v);
     try {
-      if (!remoteAudioNodes.has(v)) v.muted = false;
-      await v.play();
+      if (v.paused) await v.play();
     } catch {
-      try {
-        v.muted = true;
-        await v.play();
-        routeRemoteAudioViaContext(v);
-      } catch {
-        /* retried on next connected/unmute/tap */
-      }
+      /* retried on next connected/unmute/tap */
     }
   }
 }
@@ -2769,6 +2839,11 @@ function bindRemoteTrackEvents(stream) {
 // to the Worker (POST /api/diag) so problems on devices we cannot inspect
 // (Hanna's iPad) become visible. No images, no SDP, no addresses, no secrets.
 const diag = { notes: [], errors: [], sent: 0, timers: [], started: 0, endedAt: 0, call: "" };
+
+function diagNotesForReport() {
+  const extra = [`gum:${gumCallCount()}`].concat(cameraLog().slice(-8));
+  return diag.notes.concat(extra).slice(0, 24).map((x) => String(x).slice(0, 70));
+}
 
 function diagNote(note) {
   if (diag.notes.length < 12 && !diag.notes.includes(note)) diag.notes.push(String(note).slice(0, 60));
@@ -2828,7 +2903,7 @@ async function collectDiag(event) {
     local,
     peers,
     remote,
-    notes: diag.notes.slice(),
+    notes: diagNotesForReport(),
     errors: diag.errors.slice(),
   };
 }
@@ -2882,14 +2957,7 @@ function repairSendingSoon(pc) {
         diagNote("no-send:" + (sentAudio ? "" : "a") + (sentVideo ? "" : "v"));
         if (!streamIsLive(state.localStream)) {
           diagNote("local-ended-during-call");
-          const fresh = await getLocalStream().catch(() => null);
-          if (fresh && (state.inCallWith || state.group)) {
-            const old = state.localStream;
-            state.localStream = fresh;
-            ui.localVideo.srcObject = fresh;
-            for (const other of diagPeers()) await ensureSending(other, fresh);
-            if (old && old !== fresh) stopStream(old);
-          } else if (fresh) stopStream(fresh);
+          await recoverCamera("repair");
         }
       }
     } catch (e) {
@@ -2901,18 +2969,89 @@ function repairSendingSoon(pc) {
 // V2.0.2: always start a call with live microphone and camera tracks. If a
 // previous stream survived or iOS ended the tracks (background, several
 // calls), get fresh ones instead of attaching ended tracks.
-async function acquireLocalStream() {
-  if (state.localStream && streamIsLive(state.localStream)) return state.localStream;
-  if (state.localStream) {
-    diagNote("local-stream-stale");
-    stopStream(state.localStream);
-    state.localStream = null;
-  }
-  const stream = await getLocalStream();
-  if (!stream.getVideoTracks().some((t) => t.readyState === "live")) diagNote("local-video-not-live");
-  if (!stream.getAudioTracks().some((t) => t.readyState === "live")) diagNote("local-audio-not-live");
-  return stream;
+// V2.0.3: start the single camera stream synchronously (user gesture), before
+// any network await. Resolves to the stream; errors are kept for the caller.
+function startCameraForCall() {
+  diag.callStartedAt = Date.now();
+  const p = getLocalStream().then((stream) => {
+    if (!videoTrackLive(stream)) {
+      diagNote("local-video-not-live");
+      showCameraHint(true);
+      // Track already ended when handed to us: try once more shortly after.
+      setTimeout(() => { if (!videoTrackLive(state.localStream)) recoverCamera("initial"); }, 500);
+    } else {
+      showCameraHint(false);
+    }
+    if (!stream.getAudioTracks().some((t) => t.readyState === "live")) diagNote("local-audio-not-live");
+    watchLocalVideo(stream);
+    return stream;
+  });
+  p.catch((err) => diagNote("gum-error:" + (err?.name || "error")));
+  return p;
 }
+
+function showCameraHint(on) {
+  const el = document.getElementById("camera-hint");
+  if (!el) return;
+  el.hidden = !on;
+  el.classList.toggle("hidden", !on);
+}
+
+let watchedVideo = null;
+function watchLocalVideo(stream) {
+  const track = stream?.getVideoTracks?.()[0];
+  if (!track || track === watchedVideo) return;
+  watchedVideo = track;
+  track.addEventListener("ended", () => {
+    const rel = diag.callStartedAt ? ((Date.now() - diag.callStartedAt) / 1000).toFixed(1) : "?";
+    diagNote(`video-ended@${rel}s`);
+    if (state.inCallWith || state.group || state.outgoing) recoverCamera("ended");
+  });
+}
+
+let recovering = false;
+async function recoverCamera(why) {
+  if (recovering) return;
+  if (!(state.inCallWith || state.group || state.outgoing)) return;
+  recovering = true;
+  try {
+    diagNote("reacquire:" + why);
+    const fresh = await reacquireCamera();
+    if (!(state.inCallWith || state.group || state.outgoing)) {
+      releaseLocalStream();
+      return;
+    }
+    state.localStream = fresh;
+    ui.localVideo.srcObject = fresh;
+    watchLocalVideo(fresh);
+    for (const pc of diagPeers()) await ensureSending(pc, fresh);
+    const ok = videoTrackLive(fresh);
+    diagNote(ok ? "reacquire-ok" : "reacquire-no-video");
+    showCameraHint(!ok);
+  } catch (err) {
+    diagNote("reacquire-error:" + (err?.name || "error"));
+    showCameraHint(true);
+  } finally {
+    recovering = false;
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  if (!(state.inCallWith || state.group) || !state.localStream) return;
+  if (!videoTrackLive(state.localStream)) recoverCamera("visible");
+});
+
+// track.stop() (and some iPadOS camera losses) do not fire "ended", so check
+// the camera every 2 s while a call is running.
+setInterval(() => {
+  if (!(state.inCallWith || state.group) || !state.localStream) return;
+  if (document.visibilityState !== "visible") return;
+  if (!videoTrackLive(state.localStream)) {
+    diagNote("video-dead-poll");
+    recoverCamera("poll");
+  }
+}, 2000);
 
 async function startCall(person) {
   if (!state.identity || !person) return;
@@ -2933,6 +3072,9 @@ async function startCall(person) {
     return;
   }
   hangup(false);
+  // V2.0.3: start the camera request inside the tap, before any await
+  // (/api/config), as V1.12 did.
+  const cameraReady = startCameraForCall();
   await refreshIceBeforeCall();
   state.inCallWith = person;
   state.outgoing = true;
@@ -2942,7 +3084,7 @@ async function startCall(person) {
   ui.callStatus.textContent = `Warten auf ${person.name}…`;
   delete ui.callStatus.dataset.offline;
   try {
-    state.localStream = await acquireLocalStream();
+    state.localStream = await cameraReady;
     ui.localVideo.srcObject = state.localStream;
     state.pc = createPeer(state.config.iceServers, state.localStream, peerHandlers(person.nr));
     await ensureSending(state.pc, state.localStream);
@@ -2957,8 +3099,10 @@ async function startCall(person) {
       callId: state.callId,
       sdp: state.pc.localDescription,
     });
-  } catch {
+  } catch (err) {
     ui.callStatus.textContent = "Kamera oder Mikrofon nicht verfügbar";
+    diagNote("call-setup-error:" + (err?.name || "error"));
+    if (err && /NotAllowed|NotFound|NotReadable|Overconstrained|Abort|Security/.test(err.name || "")) showCameraHint(true);
   }
 }
 
@@ -3050,7 +3194,7 @@ function dropLocalCall() {
   stopRingtone();
   closePeer(state.pc);
   state.pc = null;
-  stopStream(state.localStream);
+  releaseLocalStream();
   state.localStream = null;
   ui.localVideo.srcObject = null;
   state.inCallWith = null;
@@ -3082,10 +3226,15 @@ async function acceptIncoming() {
   stopRingtone();
   show(ui.ringHint, false);
   ui.incoming?.classList.remove("is-waiting-audio");
+  // V2.0.3: camera request starts in the "Annehmen" tap, before /api/config.
+  const cameraReady = startCameraForCall();
   await refreshIceBeforeCall();
   const from = state.pendingFrom;
   const offer = state.pendingOffer;
-  if (!from || !offer) return;
+  if (!from || !offer) {
+    releaseLocalStream();
+    return;
+  }
   state.inCallWith = from;
   state.outgoing = false;
   state.incomingShowHostIcon = false;
@@ -3108,7 +3257,7 @@ async function acceptIncoming() {
   renderGrid();
   ui.callStatus.textContent = "Verbinden…";
   try {
-    state.localStream = await acquireLocalStream();
+    state.localStream = await cameraReady;
     ui.localVideo.srcObject = state.localStream;
     const g = state.group && grp && state.group.id === grp.id ? state.group : null;
     state.pc = createPeer(
@@ -3139,8 +3288,10 @@ async function acceptIncoming() {
       const waiting = g.waiters.splice(0);
       for (const fn of waiting) fn();
     }
-  } catch {
+  } catch (err) {
     ui.callStatus.textContent = "Kamera oder Mikrofon nicht verfügbar";
+    diagNote("call-setup-error:" + (err?.name || "error"));
+    if (err && /NotAllowed|NotFound|NotReadable|Overconstrained|Abort|Security/.test(err.name || "")) showCameraHint(true);
   }
 }
 
@@ -3185,6 +3336,11 @@ ui.btnDecline.addEventListener("click", () => {
 ui.btnHangup.addEventListener("click", () => hangup(false));
 
 function hangup(remote) {
+  // V2.0.3: remember whether a call was actually running. Starting a new call
+  // calls hangup(false) first; when nothing was running, a camera stream that
+  // the permission prime just opened for this very tap must not be stopped
+  // and reopened.
+  const hadCall = !!(state.inCallWith || state.group || state.localStream || state.pc || state.outgoing);
   stopRingtone();
   const g = state.group;
   if (!remote && g) {
@@ -3219,7 +3375,8 @@ function hangup(remote) {
   const diagDone = finishCallDiag();
   closePeer(state.pc);
   state.pc = null;
-  stopStream(state.localStream);
+  if (hadCall) releaseLocalStream();
+  showCameraHint(false);
   state.localStream = null;
   state.remoteStream = null;
   ui.localVideo.srcObject = null;
@@ -3420,6 +3577,7 @@ async function startGroupCall(people) {
     return;
   }
   hangup(false);
+  const cameraReady = startCameraForCall();
   await refreshIceBeforeCall();
   const id = (crypto.randomUUID && crypto.randomUUID()) || `g-${Date.now()}`;
   const members = list.map((p) => Number(p.nr));
@@ -3442,13 +3600,9 @@ async function startGroupCall(people) {
   ui.callStatus.textContent = "";
   renderGrid();
   try {
-    if (state.localStream && !streamIsLive(state.localStream)) {
-      stopStream(state.localStream);
-      state.localStream = null;
-    }
-    const stream = await getLocalStream();
+    const stream = await cameraReady;
     if (state.group !== g) {
-      stopStream(stream);
+      releaseLocalStream();
       return;
     }
     state.localStream = stream;
@@ -3472,8 +3626,10 @@ async function startGroupCall(people) {
       });
       p.ring = setTimeout(() => onGroupRingTimeout(g, nr), groupRingMs);
     }
-  } catch {
+  } catch (err) {
     ui.callStatus.textContent = "Kamera oder Mikrofon nicht verfügbar";
+    diagNote("call-setup-error:" + (err?.name || "error"));
+    if (err && /NotAllowed|NotFound|NotReadable|Overconstrained|Abort|Security/.test(err.name || "")) showCameraHint(true);
   }
 }
 

@@ -1,4 +1,4 @@
-export const VERSION = "V2.0.2";
+export const VERSION = "V2.0.3";
 export const STORAGE_CODE = "hannafon-family-code";
 export const STORAGE_IDENTITY = "hannafon-identity";
 export const MEDIA_CACHE = "hannafon-media-v1.01";

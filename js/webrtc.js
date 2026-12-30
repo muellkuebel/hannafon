@@ -11,14 +11,50 @@ const MEDIA_CONSTRAINTS = {
 
 // iOS/iPadOS shows its own system dialog for camera/microphone. A web app can
 // neither suppress nor pre-approve it. What we can do: trigger it once, early,
-// on a real tap (setup "Das bin ich" or the first tap after launch), stop the
-// tracks right away (no camera indicator between calls), and skip it when the
-// Permissions API already says "granted" or "denied".
+// on a real tap (setup "Das bin ich" or the first tap after launch), and skip
+// it when the Permissions API already says "granted" or "denied".
+//
+// V2.0.3: there is exactly ONE active camera stream.
+// - The early permission request no longer opens and stops its own camera.
+//   Stopping a camera and reopening it right away (pointerdown = prime,
+//   click = call) can leave the new video track "ended" on some iPadOS
+//   versions. The prime stream is kept and handed to the next call.
+// - A call reuses the live stream instead of calling getUserMedia again.
+// - If the camera fails or its video track is ended, simpler constraints are
+//   tried ({ video: true }).
 let permState = "unknown"; // "granted" | "denied" | "prompt" | "unknown"
 let permWatched = false;
 let primeInFlight = null;
 let primedThisSession = false;
 const primeLog = [];
+
+// Diagnostics about camera acquisition (no images, no device IDs).
+const camLog = [];
+let gumCalls = 0;
+let activeStream = null;
+let activePromise = null;
+let cameraWanted = false; // true while a call wants the camera
+const camListeners = new Set();
+
+function camNote(text) {
+  camLog.push(String(text).slice(0, 70));
+  if (camLog.length > 24) camLog.shift();
+}
+
+export function cameraLog() {
+  return camLog.slice();
+}
+export function gumCallCount() {
+  return gumCalls;
+}
+export function onCameraEvent(fn) {
+  camListeners.add(fn);
+}
+function emitCamera(type, detail) {
+  for (const fn of camListeners) {
+    try { fn(type, detail); } catch { /* ignore */ }
+  }
+}
 
 function combineStates(cam, mic) {
   if (cam === "granted" && mic === "granted") return "granted";
@@ -59,6 +95,84 @@ export function mediaPrimeLog() {
   return primeLog.slice();
 }
 
+export function videoTrackLive(stream) {
+  return !!stream && stream.getVideoTracks().some((t) => t.readyState === "live");
+}
+export function audioTrackLive(stream) {
+  return !!stream && stream.getAudioTracks().some((t) => t.readyState === "live");
+}
+
+function watchTracks(stream, origin) {
+  for (const t of stream.getTracks()) {
+    t.addEventListener("ended", () => {
+      camNote(`${origin}:${t.kind[0]}-ended`);
+      emitCamera("ended", { kind: t.kind, stream, origin });
+    });
+    t.addEventListener("mute", () => camNote(`${origin}:${t.kind[0]}-mute`));
+    t.addEventListener("unmute", () => camNote(`${origin}:${t.kind[0]}-unmute`));
+  }
+}
+
+const SIMPLE_CONSTRAINTS = { audio: true, video: true };
+const AUDIO_ONLY = { audio: true, video: false };
+
+async function gum(constraints, label) {
+  gumCalls++;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    const v = stream.getVideoTracks()[0];
+    camNote(`gum#${gumCalls}:${label}:ok:${stream.getTracks().map((t) => t.kind[0] + ":" + t.readyState + (t.muted ? ":m" : "")).join("+")}${v ? ":" + String(v.label || "").slice(0, 18) : ""}`);
+    return stream;
+  } catch (err) {
+    camNote(`gum#${gumCalls}:${label}:${err?.name || "error"}`);
+    throw err;
+  }
+}
+
+// Acquire camera + microphone, with fallbacks. Never returns a stream whose
+// video track is ended if a retry can do better.
+async function acquireCamera(reason) {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error("unsupported");
+  if (primeInFlight) await primeInFlight.catch(() => {});
+  let stream = null;
+  let firstError = null;
+  try {
+    stream = await gum(MEDIA_CONSTRAINTS, reason + "/4:3");
+  } catch (err) {
+    firstError = err;
+    if (err && (err.name === "NotAllowedError" || err.name === "SecurityError")) {
+      permState = "denied";
+      throw err;
+    }
+  }
+  if (!stream || !videoTrackLive(stream)) {
+    if (stream) {
+      camNote("video-not-live-after-gum");
+      stopStream(stream);
+    }
+    try {
+      const retry = await gum(SIMPLE_CONSTRAINTS, reason + "/simple");
+      if (stream && !videoTrackLive(retry)) {
+        // keep whichever has video; otherwise keep retry (has audio)
+      }
+      stream = retry;
+    } catch (err) {
+      if (!stream) {
+        // Last resort: microphone only, so the call still has sound.
+        try {
+          stream = await gum(AUDIO_ONLY, reason + "/audio");
+          camNote("audio-only");
+        } catch (err2) {
+          throw firstError || err2;
+        }
+      }
+    }
+  }
+  permState = "granted";
+  watchTracks(stream, reason);
+  return stream;
+}
+
 // Call synchronously from a tap handler (no await before it), so the request
 // is clearly tied to the user's gesture on iOS.
 export function primeMediaPermission(reason = "tap") {
@@ -69,13 +183,39 @@ export function primeMediaPermission(reason = "tap") {
     return Promise.resolve(permState);
   }
   if (!navigator.mediaDevices?.getUserMedia) return Promise.resolve("unsupported");
+  if (activeStream || activePromise || cameraWanted) return Promise.resolve(permState);
   primedThisSession = true;
   primeLog.push({ reason, requested: true });
-  primeInFlight = navigator.mediaDevices
-    .getUserMedia(MEDIA_CONSTRAINTS)
+  primeInFlight = acquireCamera("prime")
     .then((stream) => {
-      stopStream(stream);
       permState = "granted";
+      if (cameraWanted || activeStream) {
+        // A call started meanwhile: it will use this stream (or already has one).
+        if (!activeStream && videoTrackLive(stream)) {
+          activeStream = stream;
+          camNote("prime-kept-for-call");
+        } else {
+          stopStream(stream);
+          camNote("prime-stopped-extra");
+        }
+      } else {
+        if (reason === "setup") {
+          // Setup tap never starts a call: release right away (as before).
+          stopStream(stream);
+          camNote("prime-released");
+        } else {
+          // Keep it briefly: the click of the same tap may start a call.
+          activeStream = stream;
+          camNote("prime-kept");
+          setTimeout(() => {
+            if (!cameraWanted && activeStream === stream) {
+              stopStream(stream);
+              activeStream = null;
+              camNote("prime-released");
+            }
+          }, 600);
+        }
+      }
       return "granted";
     })
     .catch((err) => {
@@ -92,12 +232,71 @@ export function primeMediaPermission(reason = "tap") {
   return primeInFlight;
 }
 
+// Mark that a call is starting; call synchronously in the tap handler.
+export function beginCameraUse() {
+  cameraWanted = true;
+}
+
+// Returns the single live local stream, acquiring it if needed.
+// Must be started from a user gesture the first time on iOS.
 export async function getLocalStream() {
-  // Never stack a second system prompt on top of a running prime.
-  if (primeInFlight) await primeInFlight.catch(() => {});
-  const stream = await navigator.mediaDevices.getUserMedia(MEDIA_CONSTRAINTS);
-  permState = "granted";
-  return stream;
+  cameraWanted = true;
+  if (activeStream && videoTrackLive(activeStream) && audioTrackLive(activeStream)) return activeStream;
+  if (activePromise) return activePromise;
+  activePromise = (async () => {
+    if (primeInFlight) await primeInFlight.catch(() => {});
+    if (activeStream && videoTrackLive(activeStream) && audioTrackLive(activeStream)) return activeStream;
+    const old = activeStream;
+    activeStream = null;
+    const stream = await acquireCamera("call");
+    if (old && old !== stream) {
+      stopStream(old);
+      camNote("old-stream-stopped");
+    }
+    activeStream = stream;
+    return stream;
+  })().finally(() => { activePromise = null; });
+  return activePromise;
+}
+
+// Replace only the camera track of the active stream (after it ended).
+export async function reacquireCamera() {
+  if (activePromise) return activePromise;
+  activePromise = (async () => {
+    const fresh = await acquireCamera("reacquire");
+    const current = activeStream;
+    if (current && current !== fresh) {
+      for (const t of current.getVideoTracks()) {
+        current.removeTrack(t);
+        if (t.readyState !== "ended") t.stop();
+      }
+      for (const t of fresh.getVideoTracks()) current.addTrack(t);
+      for (const t of fresh.getAudioTracks()) t.stop();
+      // keep existing live audio of current; if audio ended, take fresh audio
+      if (!audioTrackLive(current)) {
+        const a = await gum(AUDIO_ONLY, "reacquire/audio").catch(() => null);
+        if (a) for (const t of a.getAudioTracks()) current.addTrack(t);
+      }
+      activeStream = current;
+      return current;
+    }
+    activeStream = fresh;
+    return fresh;
+  })().finally(() => { activePromise = null; });
+  return activePromise;
+}
+
+export function releaseLocalStream() {
+  cameraWanted = false;
+  if (activeStream) {
+    stopStream(activeStream);
+    activeStream = null;
+    camNote("released");
+  }
+}
+
+export function activeLocalStream() {
+  return activeStream;
 }
 
 // V2.0: prefer H.264, then VP8 (reliable hardware decoding on older iPads).

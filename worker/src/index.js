@@ -2,7 +2,7 @@ import { HannafonRoom } from "./room.js";
 import { HOST_NR, parseHostSession } from "./host-auth.js";
 export { HannafonRoom };
 
-const VERSION = "V2.0.2";
+const VERSION = "V2.0.3";
 
 function normalizeCode(code) {
   return String(code || "")

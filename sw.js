@@ -1,5 +1,5 @@
-const VERSION = "V2.0.2";
-const CACHE = "hannafon-v2.0.2";
+const VERSION = "V2.0.3";
+const CACHE = "hannafon-v2.0.3";
 const SHELL = [
   "./",
   "./index.html",

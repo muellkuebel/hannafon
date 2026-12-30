@@ -350,7 +350,10 @@
     </section>
 
     <section id="screen-call" class="screen hidden" hidden>
-      <video id="remote-video" autoplay playsinline webkit-playsinline></video>
+      <video id="remote-video" autoplay playsinline webkit-playsinline muted></video>
+      <!-- V2.0.3: remote sound, independent of video frames. -->
+      <audio id="remote-audio" autoplay playsinline webkit-playsinline hidden></audio>
+      <p id="camera-hint" class="camera-hint hidden" hidden>Kamera nicht verfügbar – bitte Kamera-Zugriff erlauben</p>
       <!-- V1.09: group call tiles (one per person, contain, black letterbox). -->
       <div id="call-grid" class="call-grid hidden" hidden></div>
       <video id="local-video" autoplay playsinline webkit-playsinline muted></video>
@@ -381,7 +384,7 @@
     <div id="taken-toast" class="taken-toast hidden" hidden>Anderswo angenommen</div>
 
     <div id="reset-sheet" class="reset-sheet hidden" hidden>
-      <p class="version">Hannafon V2.0.2</p>
+      <p class="version">Hannafon V2.0.3</p>
       <button type="button" id="btn-reset" class="pill pill-ink">Alles zurücksetzen</button>
       <button type="button" id="btn-reset-cancel" class="btn-text">Abbrechen</button>
     </div>

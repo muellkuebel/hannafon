@@ -213,7 +213,7 @@ export async function runV201Tests({ browser, APP = "http://127.0.0.1:4173/hanna
         return { names, entries: (await c.keys()).map((r) => r.url) };
       });
       assert.ok(cached.names.includes("hannafon-media-v1.01"));
-      assert.ok(cached.names.includes("hannafon-v2.0.2") || !cached.names.some((n) => /^hannafon-v/.test(n)));
+      assert.ok(cached.names.includes("hannafon-v2.0.3") || !cached.names.some((n) => /^hannafon-v/.test(n)));
       assert.equal(cached.entries.some((u) => /\/family(?:-blur)?\.|\/masks\/1\.webp/.test(u)), false, "old images removed from cache");
       assert.ok(cached.entries.some((u) => u === `${API}/api/media/${selfiePath}`), "cached self-uploaded photo preserved");
 
@@ -313,7 +313,7 @@ export async function runV201Tests({ browser, APP = "http://127.0.0.1:4173/hanna
     }
 
     const health = await (await fetch(`${API}/api/health`)).json();
-    assert.equal(health.version, "V2.0.2");
+    assert.equal(health.version, "V2.0.3");
     return "V2.0.1 installation tutorial (iPhone, Android, Mac Chrome/Safari), iOS/Android PWA invitation transfer, Oma Hanna, monograms, cache cleanup, preserved uploads, one-time photo migration";
   } finally {
     for (const ctx of contexts) await ctx.close().catch(() => {});
