@@ -1,6 +1,6 @@
 {
   "name": "hannafon",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Hannafon local PWA. Family photo, masks, crops and names are not in this repository.",
   "main": "index.js",
   "directories": {

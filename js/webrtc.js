@@ -118,8 +118,10 @@ export function preferVideoCodecs(pc) {
       .sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i)
       .map((x) => x.c);
     for (const t of pc.getTransceivers()) {
-      const kind = t.receiver?.track?.kind || t.sender?.track?.kind;
-      if (kind && kind !== "video") continue;
+      // V2.0.2: only the video transceiver. Before negotiation the receiver
+      // track of the audio transceiver may not tell its kind yet.
+      const kind = t.sender?.track?.kind || t.receiver?.track?.kind;
+      if (kind !== "video") continue;
       if (typeof t.setCodecPreferences === "function") {
         try { t.setCodecPreferences(sorted); } catch { /* ignore */ }
       }
@@ -269,4 +271,112 @@ export function readSendCaps(pc) {
     const e = (s.getParameters().encodings || [])[0] || {};
     return { kind: s.track.kind, maxBitrate: e.maxBitrate ?? null, maxFramerate: e.maxFramerate ?? null };
   });
+}
+
+// ---------------------------------------------------------------------------
+// V2.0.2: make sure this connection really SENDS our microphone and camera.
+// Repairs: a missing sender, a sender whose track ended (e.g. camera stopped
+// by iOS after several calls or while the app was in the background), a
+// transceiver that is not sendrecv, and a disabled track. Never throws.
+export function streamIsLive(stream) {
+  if (!stream) return false;
+  const audio = stream.getAudioTracks().some((t) => t.readyState === "live");
+  const video = stream.getVideoTracks().some((t) => t.readyState === "live");
+  return audio && video;
+}
+
+export async function ensureSending(pc, stream) {
+  const result = { repaired: [], errors: [] };
+  if (!pc || !stream || pc.connectionState === "closed") return result;
+  try {
+    const transceivers = pc.getTransceivers();
+    for (const track of stream.getTracks()) {
+      if (track.readyState !== "live") continue;
+      if (!track.enabled) {
+        track.enabled = true;
+        result.repaired.push(track.kind + ":enabled");
+      }
+      let tr = transceivers.find((t) => t.sender?.track === track);
+      if (!tr) {
+        tr = transceivers.find((t) => (t.sender?.track?.kind || t.receiver?.track?.kind) === track.kind);
+      }
+      if (!tr) {
+        try {
+          pc.addTrack(track, stream);
+          result.repaired.push(track.kind + ":added");
+        } catch (e) {
+          result.errors.push(track.kind + ":add:" + (e?.name || "error"));
+        }
+        continue;
+      }
+      const current = tr.sender?.track;
+      if (!current || current !== track || current.readyState === "ended") {
+        try {
+          await tr.sender.replaceTrack(track);
+          result.repaired.push(track.kind + ":replaced");
+        } catch (e) {
+          try {
+            pc.addTrack(track, stream);
+            result.repaired.push(track.kind + ":added");
+          } catch (e2) {
+            result.errors.push(track.kind + ":replace:" + (e?.name || "error"));
+          }
+        }
+      }
+      try {
+        if (tr.direction === "recvonly" || tr.direction === "inactive") {
+          tr.direction = "sendrecv";
+          result.repaired.push(track.kind + ":sendrecv");
+        }
+      } catch (e) {
+        result.errors.push(track.kind + ":direction:" + (e?.name || "error"));
+      }
+    }
+  } catch (e) {
+    result.errors.push("ensure:" + (e?.name || "error"));
+  }
+  return result;
+}
+
+// Compact, privacy-safe snapshot of one connection (no SDP, no candidates,
+// no addresses, no credentials).
+export async function summarizePeer(pc) {
+  if (!pc) return null;
+  const out = {
+    conn: pc.connectionState,
+    ice: pc.iceConnectionState,
+    sig: pc.signalingState,
+    tx: pc.getTransceivers().map((t) => {
+      const s = t.sender?.track;
+      return [
+        t.mid ?? "",
+        (s?.kind || t.receiver?.track?.kind || "?")[0],
+        t.direction,
+        t.currentDirection || "",
+        s ? s.readyState + (s.enabled ? "" : "/off") + (s.muted ? "/muted" : "") : "none",
+      ].join(":");
+    }),
+    send: {},
+    recv: {},
+  };
+  try {
+    const stats = await pc.getStats();
+    const codecs = {};
+    stats.forEach((r) => { if (r.type === "codec") codecs[r.id] = String(r.mimeType || "").replace(/^(video|audio)\//, ""); });
+    stats.forEach((r) => {
+      if (r.type === "outbound-rtp") {
+        out.send[r.kind] = { p: r.packetsSent || 0, b: r.bytesSent || 0, f: r.framesEncoded ?? undefined, c: codecs[r.codecId] };
+      } else if (r.type === "inbound-rtp") {
+        out.recv[r.kind] = { p: r.packetsReceived || 0, b: r.bytesReceived || 0, f: r.framesDecoded ?? undefined, c: codecs[r.codecId] };
+      } else if (r.type === "candidate-pair" && (r.nominated || r.state === "succeeded") && r.bytesSent + r.bytesReceived > 0) {
+        out.pair = out.pair || r.state;
+      }
+    });
+    stats.forEach((r) => {
+      if (r.type === "local-candidate" && r.candidateType) out.local = [...new Set([...(out.local || []), r.candidateType])];
+    });
+  } catch {
+    /* ignore */
+  }
+  return out;
 }

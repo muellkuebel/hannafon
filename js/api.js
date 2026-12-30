@@ -240,3 +240,17 @@ export async function checkAuth(code) {
 export function reportUnauthorized(code) {
   if (unauthorizedHandler) unauthorizedHandler(code);
 }
+
+// V2.0.2: compact call diagnostics (no images, no secrets). Failures are ignored.
+export async function postDiag(code, payload) {
+  const body = JSON.stringify(payload);
+  if (body.length > 6000) return false;
+  const res = await fetch(`${apiOrigin()}/api/diag`, {
+    method: "POST",
+    headers: codeHeaders(code),
+    body,
+    keepalive: true,
+    cache: "no-store",
+  });
+  return res.ok;
+}

@@ -31,6 +31,7 @@ import {
   recoverHostSession,
   checkAuth,
   reportUnauthorized,
+  postDiag,
 } from "./api.js";
 import {
   decodeImageFile,
@@ -56,6 +57,9 @@ import {
   applySendCaps,
   readSendCaps,
   SEND_CAPS,
+  streamIsLive,
+  ensureSending,
+  summarizePeer,
 } from "./webrtc.js";
 import {
   startRingtone,
@@ -246,6 +250,7 @@ function showScreen(name) {
   if (name !== "photo") closeAddressbook();
   if (name !== "standby") show(ui.ringSheet, false);
   updateCornerButtons();
+  if (name === "call" && state.screen !== "call") startCallDiag();
   state.screen = name;
   syncInstallHandoff(name);
   requestEdgeColors();
@@ -2591,6 +2596,7 @@ function onCallTakenElsewhere() {
   goHome();
   show(ui.takenToast, true);
   setTimeout(() => show(ui.takenToast, false), 2400);
+  cleanupAfterCall();
 }
 
 function peerHandlers(peerNr) {
@@ -2605,7 +2611,7 @@ function peerHandlers(peerNr) {
       }),
     onTrack: (stream) => {
       state.remoteStream = stream;
-      if (ui.remoteVideo.srcObject !== stream) ui.remoteVideo.srcObject = stream;
+      attachRemoteStream(ui.remoteVideo, stream);
       bindRemoteTrackEvents(stream);
       tryPlayRemote();
     },
@@ -2614,6 +2620,7 @@ function peerHandlers(peerNr) {
         ui.callStatus.textContent = "";
         // V1.09: (re)apply the 1:1 send cap once negotiated (WebKit).
         if (state.pc && !state.group) applySendCaps(state.pc, 1);
+        if (state.pc && !state.group) repairSendingSoon(state.pc);
         tryPlayRemote();
       }
       if (s === "failed" || s === "disconnected") {
@@ -2712,6 +2719,19 @@ function routeRemoteAudioViaContext(v) {
 
 // Try to start remote playback; if the browser blocks unmuted playback, play
 // the video muted and route the sound through the unlocked AudioContext.
+// V2.0.2: assign the remote stream and, when tracks are added later (audio and
+// video often arrive as two "track" events), re-assign it so older WebKit
+// picks up the newly added track.
+function attachRemoteStream(v, stream) {
+  if (!v || !stream) return;
+  if (v.srcObject !== stream) v.srcObject = stream;
+  else if (v._attachedTracks !== stream.getTracks().length) {
+    v.srcObject = null;
+    v.srcObject = stream;
+  }
+  v._attachedTracks = stream.getTracks().length;
+}
+
 async function tryPlayRemote() {
   for (const v of remoteVideos()) {
     v.setAttribute("playsinline", "");
@@ -2744,6 +2764,156 @@ function bindRemoteTrackEvents(stream) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// V2.0.2 call diagnostics: a few compact WebRTC statistics per call are sent
+// to the Worker (POST /api/diag) so problems on devices we cannot inspect
+// (Hanna's iPad) become visible. No images, no SDP, no addresses, no secrets.
+const diag = { notes: [], errors: [], sent: 0, timers: [], started: 0, endedAt: 0, call: "" };
+
+function diagNote(note) {
+  if (diag.notes.length < 12 && !diag.notes.includes(note)) diag.notes.push(String(note).slice(0, 60));
+}
+window.addEventListener("error", (ev) => {
+  if (diag.errors.length < 6) diag.errors.push(String(ev?.message || "error").slice(0, 120));
+});
+window.addEventListener("unhandledrejection", (ev) => {
+  const r = ev?.reason;
+  if (diag.errors.length < 6) diag.errors.push(("rejection: " + (r?.name ? r.name + " " : "") + (r?.message || r || "")).slice(0, 120));
+});
+
+function diagPeers() {
+  const list = [];
+  const g = state.group;
+  if (g) {
+    for (const p of g.peers.values()) if (p.pc) list.push(p.pc);
+  } else if (state.pc) list.push(state.pc);
+  return [...new Set(list)];
+}
+
+function mediaElementInfo(v) {
+  if (!v) return null;
+  const tracks = v.srcObject?.getTracks?.() || [];
+  return {
+    paused: !!v.paused,
+    muted: !!v.muted,
+    rs: v.readyState,
+    w: v.videoWidth || 0,
+    tracks: tracks.map((t) => t.kind[0] + ":" + t.readyState + (t.muted ? ":m" : "")).join(","),
+  };
+}
+
+async function collectDiag(event) {
+  // Read synchronous state first: the call may be torn down while stats load.
+  const local = state.localStream ? state.localStream.getTracks().map((t) => t.kind[0] + ":" + t.readyState + (t.enabled ? "" : ":off") + (t.muted ? ":m" : "")).join(",") : "";
+  const remote = mediaElementInfo(ui.remoteVideo);
+  const outgoing = !!state.outgoing;
+  const group = !!state.group;
+  const elapsed = diag.started ? Math.round((Date.now() - diag.started) / 1000) : diag.endedAt;
+  const pcs = diagPeers().slice(0, 3);
+  const peers = [];
+  for (const pc of pcs) peers.push(await summarizePeer(pc));
+  const ua = navigator.userAgent || "";
+  const device = /iPad|Macintosh.*Mobile/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1) ? "ipad" : /iPhone/.test(ua) ? "iphone" : /Android/.test(ua) ? "android" : "desktop";
+  return {
+    event,
+    version: VERSION,
+    person: Number(state.identity?.nr) || 0,
+    role: state.identity && state.config && isHostPerson(state.identity, state.config) ? "host" : "guest",
+    device,
+    standalone: isStandaloneApp(),
+    outgoing,
+    group,
+    call: diag.call,
+    t: elapsed || 0,
+    local,
+    peers,
+    remote,
+    notes: diag.notes.slice(),
+    errors: diag.errors.slice(),
+  };
+}
+
+async function sendDiag(event) {
+  if (!state.code || !state.identity) return;
+  try {
+    const payload = await collectDiag(event);
+    diag.sent++;
+    await postDiag(state.code, payload);
+  } catch {
+    /* diagnostics must never disturb a call */
+  }
+}
+
+function startCallDiag() {
+  for (const t of diag.timers) clearTimeout(t);
+  diag.timers = [];
+  diag.notes = [];
+  diag.sent = 0;
+  diag.started = Date.now();
+  diag.call = String(state.callId || state.group?.id || "").slice(-8);
+  diag.timers.push(setTimeout(() => sendDiag("call-6s"), 6000));
+  diag.timers.push(setTimeout(() => sendDiag("call-20s"), 20000));
+}
+
+async function finishCallDiag() {
+  for (const t of diag.timers) clearTimeout(t);
+  diag.timers = [];
+  if (!diag.started) return;
+  diag.endedAt = Math.round((Date.now() - diag.started) / 1000);
+  diag.started = 0;
+  // Only report calls that actually created a connection.
+  if (diagPeers().length) await sendDiag("call-end");
+}
+
+// After "connected": if we send nothing although our tracks should be live,
+// repair the senders once and note it.
+function repairSendingSoon(pc) {
+  if (!pc || pc._repairScheduled) return;
+  pc._repairScheduled = true;
+  setTimeout(async () => {
+    try {
+      if (pc.connectionState === "closed" || !state.localStream) return;
+      const before = await summarizePeer(pc);
+      const sentAudio = before?.send?.audio?.p || 0;
+      const sentVideo = before?.send?.video?.f || before?.send?.video?.p || 0;
+      const r = await ensureSending(pc, state.localStream);
+      if (r.repaired.length) diagNote("repair:" + r.repaired.join("+"));
+      if (!sentAudio || !sentVideo) {
+        diagNote("no-send:" + (sentAudio ? "" : "a") + (sentVideo ? "" : "v"));
+        if (!streamIsLive(state.localStream)) {
+          diagNote("local-ended-during-call");
+          const fresh = await getLocalStream().catch(() => null);
+          if (fresh && (state.inCallWith || state.group)) {
+            const old = state.localStream;
+            state.localStream = fresh;
+            ui.localVideo.srcObject = fresh;
+            for (const other of diagPeers()) await ensureSending(other, fresh);
+            if (old && old !== fresh) stopStream(old);
+          } else if (fresh) stopStream(fresh);
+        }
+      }
+    } catch (e) {
+      diagNote("repair-error:" + (e?.name || "error"));
+    }
+  }, 4000);
+}
+
+// V2.0.2: always start a call with live microphone and camera tracks. If a
+// previous stream survived or iOS ended the tracks (background, several
+// calls), get fresh ones instead of attaching ended tracks.
+async function acquireLocalStream() {
+  if (state.localStream && streamIsLive(state.localStream)) return state.localStream;
+  if (state.localStream) {
+    diagNote("local-stream-stale");
+    stopStream(state.localStream);
+    state.localStream = null;
+  }
+  const stream = await getLocalStream();
+  if (!stream.getVideoTracks().some((t) => t.readyState === "live")) diagNote("local-video-not-live");
+  if (!stream.getAudioTracks().some((t) => t.readyState === "live")) diagNote("local-audio-not-live");
+  return stream;
+}
+
 async function startCall(person) {
   if (!state.identity || !person) return;
   if (isHostPerson(state.identity, state.config)) {
@@ -2772,9 +2942,10 @@ async function startCall(person) {
   ui.callStatus.textContent = `Warten auf ${person.name}…`;
   delete ui.callStatus.dataset.offline;
   try {
-    state.localStream = await getLocalStream();
+    state.localStream = await acquireLocalStream();
     ui.localVideo.srcObject = state.localStream;
     state.pc = createPeer(state.config.iceServers, state.localStream, peerHandlers(person.nr));
+    await ensureSending(state.pc, state.localStream);
     const offer = await state.pc.createOffer();
     await state.pc.setLocalDescription(offer);
     applySendCaps(state.pc, 1);
@@ -2937,7 +3108,7 @@ async function acceptIncoming() {
   renderGrid();
   ui.callStatus.textContent = "Verbinden…";
   try {
-    state.localStream = await getLocalStream();
+    state.localStream = await acquireLocalStream();
     ui.localVideo.srcObject = state.localStream;
     const g = state.group && grp && state.group.id === grp.id ? state.group : null;
     state.pc = createPeer(
@@ -2950,6 +3121,7 @@ async function acceptIncoming() {
     for (const c of state.pendingIce || []) await addIce(state.pc, c);
     state.pendingIce = [];
     await flushIce(state.pc);
+    await ensureSending(state.pc, state.localStream);
     const answer = await state.pc.createAnswer();
     await state.pc.setLocalDescription(answer);
     applySendCaps(state.pc, g ? groupRemoteCount() : 1);
@@ -2972,6 +3144,28 @@ async function acceptIncoming() {
   }
 }
 
+// V2.0.2: after any call end (hangup, remote hangup, decline, taken elsewhere)
+// make sure no leftover call layer, sheet or pointer capture can block taps on
+// the standby screen, e.g. Einstellungen → "Mein Foto ändern".
+function cleanupAfterCall() {
+  if (state.inCallWith || state.group || state.pendingFrom) return;
+  for (const el of [ui.call, ui.incoming]) {
+    if (el && !el.hidden) {
+      el.hidden = true;
+      el.classList.add("hidden");
+      diagNote("cleanup:" + el.id);
+    }
+  }
+  ui.incoming?.classList.remove("is-waiting-audio");
+  document.getElementById("app")?.classList.remove("is-in-call");
+  try {
+    for (const v of [ui.remoteVideo, ui.localVideo, ...(ui.callGrid ? ui.callGrid.querySelectorAll("video") : [])]) {
+      if (v && v.srcObject && !state.localStream) v.srcObject = null;
+    }
+  } catch { /* ignore */ }
+  stopRingtone();
+}
+
 ui.btnDecline.addEventListener("click", () => {
   stopRingtone();
   show(ui.ringHint, false);
@@ -2985,6 +3179,7 @@ ui.btnDecline.addEventListener("click", () => {
   state.pendingCallId = null;
   state.pendingIce = [];
   goHome();
+  cleanupAfterCall();
 });
 
 ui.btnHangup.addEventListener("click", () => hangup(false));
@@ -3020,6 +3215,8 @@ function hangup(remote) {
   state.pendingGroup = null;
   renderGrid();
   show(ui.incomingSub, false);
+  // Diagnostics read the connections before they are closed (fire and forget).
+  const diagDone = finishCallDiag();
   closePeer(state.pc);
   state.pc = null;
   stopStream(state.localStream);
@@ -3038,6 +3235,8 @@ function hangup(remote) {
   state.peerDevice = null;
   state.callId = null;
   if (state.identity && state.config) goHome();
+  cleanupAfterCall();
+  void diagDone;
 }
 
 // ---------------------------------------------------------------------------
@@ -3206,6 +3405,7 @@ function groupPeerHandlers(nr) {
       if (s === "connected") {
         ui.callStatus.textContent = "";
         applySendCaps(p.pc, groupRemoteCount());
+        repairSendingSoon(p.pc);
         tryPlayRemote();
       }
     },
@@ -3242,6 +3442,10 @@ async function startGroupCall(people) {
   ui.callStatus.textContent = "";
   renderGrid();
   try {
+    if (state.localStream && !streamIsLive(state.localStream)) {
+      stopStream(state.localStream);
+      state.localStream = null;
+    }
     const stream = await getLocalStream();
     if (state.group !== g) {
       stopStream(stream);
@@ -3253,6 +3457,7 @@ async function startGroupCall(people) {
       const p = groupPeer(nr);
       if (!p || state.group !== g) continue;
       p.pc = createPeer(state.config.iceServers, stream, groupPeerHandlers(nr));
+      await ensureSending(p.pc, stream);
       const offer = await p.pc.createOffer();
       await p.pc.setLocalDescription(offer);
       applySendCaps(p.pc, members.length);
@@ -3412,6 +3617,7 @@ async function onPeerJoin(data) {
   drainGroupIce(nr);
   renderGrid();
   try {
+    await ensureSending(p.pc, state.localStream);
     const offer = await p.pc.createOffer();
     await p.pc.setLocalDescription(offer);
     applyGroupCaps();
@@ -3448,6 +3654,7 @@ async function onPeerOffer(data) {
     await p.pc.setRemoteDescription(data.sdp);
     drainGroupIce(nr);
     await flushIce(p.pc);
+    await ensureSending(p.pc, state.localStream);
     const answer = await p.pc.createAnswer();
     await p.pc.setLocalDescription(answer);
     applyGroupCaps();

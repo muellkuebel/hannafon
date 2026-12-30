@@ -2,7 +2,7 @@ import { HannafonRoom } from "./room.js";
 import { HOST_NR, parseHostSession } from "./host-auth.js";
 export { HannafonRoom };
 
-const VERSION = "V2.0.1";
+const VERSION = "V2.0.2";
 
 function normalizeCode(code) {
   return String(code || "")
@@ -317,6 +317,23 @@ export default {
           if (url.pathname === "/api/subscribe" && Number(body.personNr) !== HOST_NR) return forbidden();
           if (url.pathname === "/api/push-test" && body.personNr != null && Number(body.personNr) !== HOST_NR) return forbidden();
         }
+      }
+
+      // V2.0.2 call diagnostics: compact WebRTC statistics from clients.
+      // Family code or Hanna's device session required (checked above).
+      if (url.pathname === "/api/diag" && (request.method === "POST" || request.method === "GET")) {
+        const stub = roomStub(env);
+        if (request.method === "GET") {
+          const res = await stub.fetch("https://room/diag", { method: "GET" });
+          return new Response(await res.text(), { status: res.status, headers: { ...headers, "Content-Type": "application/json", "Cache-Control": "no-store" } });
+        }
+        const text = await request.text();
+        if (text.length > 6000) return Response.json({ ok: false, error: "too large" }, { status: 413, headers });
+        let body = null;
+        try { body = JSON.parse(text); } catch { /* ignore */ }
+        if (!body || typeof body !== "object") return Response.json({ ok: false }, { status: 400, headers });
+        const res = await roomPost(env, "/diag", body);
+        return new Response(await res.text(), { status: res.status, headers: { ...headers, "Content-Type": "application/json", "Cache-Control": "no-store" } });
       }
 
       if (url.pathname === "/api/config" && request.method === "GET") {

@@ -362,6 +362,27 @@ export class HannafonRoom {
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
 
+    // V2.0.2: last ~50 call diagnostic reports, sanitized, no media content.
+    if (url.pathname === "/diag") {
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS call_diag (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        entry TEXT NOT NULL
+      )`);
+      if (request.method === "GET") {
+        const rows = [...this.ctx.storage.sql.exec(`SELECT at, entry FROM call_diag ORDER BY id DESC LIMIT 50`)];
+        return Response.json({ ok: true, entries: rows.map((r) => ({ at: r.at, ...JSON.parse(r.entry) })) });
+      }
+      if (request.method === "POST") {
+        const body = await request.json().catch(() => null);
+        const clean = sanitizeDiag(body);
+        if (!clean) return Response.json({ ok: false }, { status: 400 });
+        this.ctx.storage.sql.exec(`INSERT INTO call_diag (at, entry) VALUES (?, ?)`, Date.now(), JSON.stringify(clean));
+        this.ctx.storage.sql.exec(`DELETE FROM call_diag WHERE id NOT IN (SELECT id FROM call_diag ORDER BY id DESC LIMIT 50)`);
+        return Response.json({ ok: true });
+      }
+    }
+
     if (url.pathname === "/subscribe" && request.method === "POST") {
       const body = await request.json();
       const sub = body.subscription;
@@ -1100,4 +1121,54 @@ export class HannafonRoom {
     }
     return Response.json({ ok: true, nr, photoVersion: String(version), photoUrl, size: b.byteLength });
   }
+}
+
+// V2.0.2: keep only known, short diagnostic fields. Strings are clipped; no
+// free-form objects, so SDP, candidates, addresses or codes cannot be stored.
+function sanitizeDiag(body) {
+  if (!body || typeof body !== "object") return null;
+  const str = (v, n = 80) => (v == null ? undefined : String(v).slice(0, n));
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : undefined);
+  const rtp = (o) => {
+    if (!o || typeof o !== "object") return undefined;
+    const out = {};
+    for (const k of ["audio", "video"]) {
+      const r = o[k];
+      if (r && typeof r === "object") out[k] = { p: num(r.p), b: num(r.b), f: num(r.f), c: str(r.c, 20) };
+    }
+    return out;
+  };
+  const peers = Array.isArray(body.peers) ? body.peers.slice(0, 3).map((p) => ({
+    conn: str(p?.conn, 20),
+    ice: str(p?.ice, 20),
+    sig: str(p?.sig, 20),
+    tx: Array.isArray(p?.tx) ? p.tx.slice(0, 6).map((x) => str(x, 60)) : [],
+    send: rtp(p?.send),
+    recv: rtp(p?.recv),
+    local: Array.isArray(p?.local) ? p.local.slice(0, 5).map((x) => str(x, 16)) : undefined,
+  })) : [];
+  const remote = body.remote && typeof body.remote === "object" ? {
+    paused: !!body.remote.paused,
+    muted: !!body.remote.muted,
+    rs: num(body.remote.rs),
+    w: num(body.remote.w),
+    tracks: str(body.remote.tracks, 80),
+  } : null;
+  return {
+    event: str(body.event, 20),
+    version: str(body.version, 12),
+    person: num(body.person),
+    role: str(body.role, 8),
+    device: str(body.device, 12),
+    standalone: !!body.standalone,
+    outgoing: !!body.outgoing,
+    group: !!body.group,
+    call: str(body.call, 8),
+    t: num(body.t),
+    local: str(body.local, 80),
+    peers,
+    remote,
+    notes: Array.isArray(body.notes) ? body.notes.slice(0, 12).map((x) => str(x, 60)) : [],
+    errors: Array.isArray(body.errors) ? body.errors.slice(0, 6).map((x) => str(x, 120)) : [],
+  };
 }
